@@ -1709,6 +1709,17 @@ type SingletonRegistry = {
 	sessions?: Map<string, SessionWatch>
 }
 
+// --- AR_INSTANT_RESUME_PATCH:v2 START (local fork only) ---
+/** Process-wide one-shot for instant resume after an interruption. Shared
+ * across plugin INSTANCES so a reload storm cannot fire one nudge per instance. */
+const INSTANT_FIRED_KEY = "__auto_resume_instant_fired__"
+/** sid -> wall-clock when the one-shot fired; re-arm only on a newer user message. */
+function firedSet(): Map<string, number> {
+	const g = globalThis as unknown as Record<string, Map<string, number> | undefined>
+	if (!(g[INSTANT_FIRED_KEY] instanceof Map)) g[INSTANT_FIRED_KEY] = new Map<string, number>()
+	return g[INSTANT_FIRED_KEY]!
+}
+// --- AR_INSTANT_RESUME_PATCH:v2 END ---
 function singletonRegistry(scope?: string): SingletonRegistry {
 	const g = globalThis as unknown as Record<string, SingletonRegistry | undefined>
 	const key = registryKeyFor(scope)
@@ -2104,6 +2115,7 @@ export default define({
 					completionHard: false,
 					latchReopened: false,
 					emptyIdleNudged: false,
+					instantInterruptResumeFired: false,
 					subagentRecoveryTried: false,
 					subagentLoopAttempts: 0,
 					subagentLoopCheckedAt: 0,
@@ -4177,6 +4189,83 @@ export default define({
 			return sent
 		}
 
+		// --- AR_DEBUG_PATCH:v2 START (local fork only; re-apply after rebase) ---
+		const AR_DEBUG_LOG = `${process.env.HOME ?? ""}/.local/share/opencode/auto-resume-debug.log`
+		const arDebug = (msg: string) => {
+			try {
+				appendFileSync(AR_DEBUG_LOG, `${new Date().toISOString()} ${msg}\n`, "utf8")
+			} catch {}
+		}
+		// --- AR_DEBUG_PATCH:v2 END ---
+		async function instantResumeAfterNonUserInterrupt(sid: string, reason: string, interruptedAt: number): Promise<void> {
+			arDebug(`instantResume SKIP reason=${JSON.stringify(reason)} not in allowlist`)
+			if (reason !== "shutdown" && reason !== "superseded" && reason !== "inactivity" && reason !== "user") return
+			const w = ensureWatch(sid)
+			arDebug(`instantResume ENTER sid=${short(sid)} reason=${JSON.stringify(reason)} recovering=${w.recovering} userCancelled=${w.userCancelled} completionSignaled=${w.completionSignaled} completionHard=${w.completionHard} instantFired=${w.instantInterruptResumeFired}`)
+			// Refresh from history FIRST so a genuine new user message (new
+			// episode / model work since the last nudge) re-arms the one-shot
+			// before we test it. A second bare stop has no new message and stays
+			// fired — stop twice and it stays stopped.
+			if (reason === "user") await new Promise((resolve) => setTimeout(resolve, 200))
+			const messages = await loadMessages(sid)
+			noteInboundUserMessage(sid, w, messages)
+			const sharedFired = firedSet()
+			arDebug(`instantResume SKIP one-shot already fired sid=${short(sid)}`)
+			if (w.instantInterruptResumeFired || sharedFired.has(sid)) return
+			arDebug(`instantResume SKIP latch sid=${short(sid)} userCancelled=${w.userCancelled} gaveUp=${w.gaveUp} permissionPending=${w.permissionPending} failureLoopLatched=${w.failureLoopLatched}`)
+			if ((reason !== "user" && w.userCancelled) || w.gaveUp || w.permissionPending || w.failureLoopLatched) return
+			arDebug(`instantResume SKIP completion sid=${short(sid)} signaled=${w.completionSignaled} hard=${w.completionHard}`)
+			if (w.completionSignaled || w.completionHard) return
+			arDebug(`instantResume SKIP recovering sid=${short(sid)} reason=${JSON.stringify(reason)}`)
+			if (w.recovering) return
+			{
+				const kind = lockKind(w)
+				if (kind) {
+					arDebug(`instantResume SKIP lock sid=${short(sid)} kind=${kind}`)
+					dbg(`${short(sid)} locked (${kind}) — refusing instant resume after interruption`)
+					return
+				}
+			}
+			arDebug(`instantResume SKIP compacting/selfAbort sid=${short(sid)} compacting=${w.compacting}`)
+			if (w.compacting || selfAbortActive(w)) return
+			arDebug(`instantResume SKIP takeover sid=${short(sid)} userCancelled=${w.userCancelled} lastGenuineUserAt=${w.lastGenuineUserAt} interruptedAt=${interruptedAt}`)
+			if ((reason !== "user" && w.userCancelled) || w.lastGenuineUserAt >= interruptedAt) return
+			if (reason === "user") {
+				w.userCancelled = false
+				w.userCancelledAt = 0
+				markIdle(sid)
+			}
+			arDebug(`instantResume SKIP waitingOnUser sid=${short(sid)}`)
+			if (isWaitingOnUser(sid, w, messages)) return
+			// A turn that ended with a completion claim is done, not interrupted
+			// mid-work — never restart it. Check the literal last line explicitly
+			// so a trailing TASK COMPLETE cannot slip through the pattern check.
+			const tail = w.lastAssistantText || lastAssistantTextFrom(messages)
+			arDebug(`instantResume SKIP completionClaimTail sid=${short(sid)}`)
+			if (tail && turnEndsWithCompletionClaim(tail)) return
+			const lastLine = stripBoundaryMarkers(tail).split("\n").map((l) => l.trim()).filter((l) => l.length > 0).pop() ?? ""
+			arDebug(`instantResume SKIP taskCompleteLastLine sid=${short(sid)}`)
+			if (/\btask\s+complete(d)?\b[.!]*$/i.test(lastLine)) return
+			// Budget: this instant continue is the episode's first, so it counts
+			// toward the shared loop window and lifetime cap like any other.
+			arDebug(`instantResume SKIP budget sid=${short(sid)} continues=${continuesInWindow(w)}`)
+			if (continuesInWindow(w) >= baseLoopMaxContinues || lifetimeExhausted(sid, w)) return
+			w.instantInterruptResumeFired = true
+			firedSet().set(sid, Date.now())
+			recordContinue(sid)
+			syncCounters(sid, w)
+			log("info", `${short(sid)} instant resume after interruption (${reason}) — one-shot before stall timeout`)
+			const ok = await injectOnce(sid, opts.continuePrompt ?? SAFE_EMPTY_IDLE_PROMPT, "interruption — instant resume")
+			arDebug(`instantResume inject sid=${short(sid)} ok=${ok}`)
+			if (ok) {
+				if (reason === "user") {
+					w.userCancelled = false
+					w.userCancelledAt = 0
+				}
+				touch(sid)
+				markBusy(sid)
+			}
+		}
 		/**
 		 * True when any assistant message exists after the newest user message.
 		 * Anything the model said or did — text, reasoning, tool calls — counts:
@@ -4497,6 +4586,9 @@ export default define({
 			w.resumeAttempts = 0
 			// The user owns the turn now: a retry scheduled before their message
 			// no longer describes what a stall after it means.
+				w.instantInterruptResumeFired = false
+				const firedAt = firedSet().get(sid)
+				if (firedAt === undefined || (typeof latest.at === "number" && latest.at > firedAt)) firedSet().delete(sid)
 			w.providerRetryAt = 0
 			// A genuine user message also closes any refire episode: the next
 			// stall starts back at the base fuse.
@@ -6911,6 +7003,13 @@ export default define({
 					w.compacting = false
 					w.compactionStartedAt = null
 					w.recovering = false
+					// A non-user interruption (shutdown/superseded/inactivity) must
+					// not leave the session sitting idle for the whole stall timeout.
+					// Fire one immediate, fully-guarded continue before that wait.
+					arDebug(`interrupt EVENT sid=${short(sid)} reason=${JSON.stringify(reason)} mine=${mine} userCancelled=${w.userCancelled} recovering=${w.recovering} willCall=${!mine && !w.userCancelled && !!reason}`)
+					if (!mine && (!w.userCancelled || reason === "user") && reason) {
+						void instantResumeAfterNonUserInterrupt(sid, reason, Date.now())
+					}
 					// Cancel any queued/delayed nudge: a pre-armed recovery must
 					// not fire after a user stop.
 					if (w.recoverTimer) {
