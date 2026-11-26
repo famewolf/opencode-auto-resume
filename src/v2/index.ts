@@ -286,6 +286,11 @@ interface SessionWatch {
 	 * set it would clear it too. */
 	consecFailureRecovers: number
 	failureLoopLatched: boolean
+	/** Consecutive quota recoveries with no genuine user message. The cooldown
+	 * ladder resets each turn, so it never exhausts when each recovery
+	 * manufactures the next 429. Only a genuine user turn resets this. */
+	quotaLoopCount: number
+	quotaLoopLatched: boolean
 	aborting: boolean
 	/** Timestamp of the last plugin-initiated `session.interrupt()`. Any abort-shaped
 	 * event inside `SELF_ABORT_TTL_MS` of it is ours, not the user's. */
@@ -891,6 +896,9 @@ const INDETERMINATE_STRIKES = 2
  * for models that are actually available", and opencode treats an openai 404 as
  * retryable. Nor 429/5xx, which are the transient rungs. */
 const PERMANENT_STATUS_CODES = new Set([401, 403])
+/** A continue re-sends the same oversized history, so it can never clear a
+ * context-limit error. Hard-latch on it. */
+const CONTEXT_LIMIT_RE = /input tokens exceed the model context limit|exceeds? the (?:model )?context (?:limit|window)|context length exceed|maximum context length/i
 /** Permanent messages that are about the session's own HISTORY, so every retry
  * re-sends the same broken payload. Measured on the live log: "Referenced
  * reasoning item" recurred in one session ~17.6 minutes apart over ~4 episodes —
@@ -1228,6 +1236,16 @@ const STOP_STATEMENT_PATTERNS: RegExp[] = [
 	/\bready\s+when\s+you'?re\s+ready\b[^.;:!?—–\n]*[.!]*$/i,
 	/\bready\s+and\s+waiting\b[^.;:!?—–\n]*[.!]*$/i,
 ]
+/** True when a stop says it is waiting on the user (approval, a decision,
+ * a physical action). Such a stop is final: an open todo must not revive it
+ * with a "please continue" reminder. */
+function isWaitingForUser(text: string): boolean {
+  const tail = text.split("\n").slice(-3).join("\n")
+  return /\bwaiting\s+on\s+(?:your|the\s+user'?s?)\b/i.test(tail)
+    || /\b(?:awaiting|waiting\s+for)\s+(?:your|the\s+user'?s?)\s+(?:go-?ahead|approval|input|decision|guidance|confirmation|direction|clarification|response|reply|action)\b/i.test(tail)
+    || /\b(?:need|needs|require|requires)\s+(?:your|the\s+user'?s?)\s+(?:go-?ahead|approval|input|decision|guidance|confirmation|direction|clarification)\b/i.test(tail)
+}
+
 function containsStopStatement(text: string): boolean {
 	const lines = stripBoundaryMarkers(text).split("\n")
 	const lastLines = lines.slice(-3).join("\n")
@@ -1623,6 +1641,15 @@ function isSyntheticInterrupt(text: string | undefined): boolean {
 function looksLikeOwnPrompt(text: string | undefined): boolean {
 	if (typeof text !== "string" || text.length === 0) return false
 	return OWN_PROMPT_SHAPES.some((re) => re.test(text))
+}
+
+/** True when a message was injected by this plugin via ctx.session.synthetic.
+ * Its body may be redacted / not match OWN_PROMPT_SHAPES, but the `auto-resume:`
+ * description travels with the stored message and survives a plugin reload.
+ * Without this, such a message reads as a genuine user turn and resets workRetries. */
+function isOwnInjectedMessage(m: unknown): boolean {
+	const mm = m as { description?: unknown } | null | undefined
+	return typeof mm?.description === "string" && mm.description.startsWith("auto-resume:")
 }
 
 function isTaskToolCall(ev: V2Event): boolean {
@@ -2089,6 +2116,8 @@ export default define({
 					lastGenuineUserAt: 0,
 					consecFailureRecovers: 0,
 					failureLoopLatched: false,
+					quotaLoopCount: 0,
+					quotaLoopLatched: false,
 					aborting: false,
 					selfAbortAt: 0,
 					interruptsThisWindow: 0,
@@ -2502,6 +2531,12 @@ export default define({
 			const tag = "rate-limit"
 			const n = w.rateLimitAttempts
 			markIdle(sid)
+			w.quotaLoopCount = (w.quotaLoopCount ?? 0) + 1
+			if (w.quotaLoopCount > 4) {
+				w.quotaLoopLatched = true
+				log("warn", `${short(sid)} quota loop (${w.quotaLoopCount} rate-limit recoveries, no genuine user message) — standing down until user turn`)
+				return
+			}
 			if (n >= ladder.length) {
 				w.awaitingQuotaRetry = false
 				log("warn", `${short(sid)} ${tag} budget exhausted (${ladder.length} attempts) — standing down until user turn`)
@@ -3133,6 +3168,7 @@ export default define({
 			if (errType && PERMANENT_ERROR_TYPES.has(errType)) return `type ${errType}`
 			if (typeof status === "number" && PERMANENT_STATUS_CODES.has(status)) return `http ${status}`
 			if (PERMANENT_GONE_RE.test(errMsg)) return errMsg.slice(0, 160)
+			if (CONTEXT_LIMIT_RE.test(errMsg)) return `context limit: ${errMsg.slice(0, 120)}`
 			if (PERMANENT_HISTORY_RE.test(errMsg)) return errMsg.slice(0, 160)
 			if (PERMANENT_UNKNOWN_MODEL_RE.test(errMsg)) {
 				if (status === 404) return null // openai 404s can be live models; keep recovering
@@ -4126,6 +4162,10 @@ export default define({
 		 * hand-off, not a death, and a latched completion is never re-nudged.
 		 */
 		async function nudgeEmptyIdleTurn(sid: string, w: SessionWatch, messages: unknown[]): Promise<boolean> {
+			if (w.quotaLoopLatched) {
+				dbg(`${short(sid)} quota loop latched — no instant nudge until a genuine user turn`)
+				return false
+			}
 			if (w.emptyIdleNudged) return false
 			if (w.userCancelled || w.gaveUp || w.permissionPending) return false
 			if (w.completionSignaled) return false
@@ -4482,6 +4522,9 @@ export default define({
 			// The prompt body itself says who wrote it. This survives a plugin
 			// reload, where the in-memory own-prompt record starts empty.
 			const ownByShape = looksLikeOwnPrompt(latest.text)
+			// Synthetic injections carry a durable `auto-resume:` description but
+			// their body is redacted / not a known shape (done-claim details).
+			const ownByDesc = typeof latest.description === "string" && latest.description.startsWith("auto-resume:")
 			const ownByTime =
 				typeof latest.at === "number" &&
 				w.lastInjectAt > 0 &&
@@ -4494,7 +4537,7 @@ export default define({
 			// there is no readable body (content null projection) AND the message
 			// arrived on our inject clock.
 			const ownByTimeOnly = ownByTime && !(typeof latest.text === "string" && latest.text.length > 0)
-			if (ownByText || ownByShape || ownByTimeOnly) {
+			if (ownByText || ownByShape || ownByDesc || ownByTimeOnly) {
 				dbg(`${short(sid)} newest user message is our own prompt — not re-arming budgets`)
 				return
 			}
@@ -4609,6 +4652,9 @@ export default define({
 			// nudge, which can never outrun the continues of the episode, so the
 			// existing `lifetimeMaxContinues` setting (9) bounds it too.
 			w.workRetries = 0
+			// A genuine user turn ends any quota stand-down loop.
+			w.quotaLoopCount = 0
+			w.quotaLoopLatched = false
 			if (ctx.storage?.remove) {
 				ctx.storage.remove(`${COUNTER_STATE_PREFIX}${sid}`).catch(() => {})
 			}
@@ -5352,6 +5398,10 @@ export default define({
 			// completion); with nothing open, latch and end the turn quietly.
 			if (containsStopStatement(text)) {
 				const open = getOpenTodos(await readTodos(sid))
+				if (isWaitingForUser(text)) {
+					dbg(`${short(sid)} turn is waiting on the user — open todos do not revive it`)
+					return
+				}
 				if (open.length > 0) {
 					await targetedRecovery(sid, "stop-open-todos", buildOpenTodosReminder(open), "todoNudgeAttempts")
 					return
@@ -6212,7 +6262,9 @@ export default define({
 					}
 					if (histText && turnEndsWithCompletionClaim(histText)) {
 						const open = getOpenTodos(await readTodos(sid))
-						if (open.length > 0) {
+						if (isWaitingForUser(histText)) {
+							dbg(`${short(sid)} quiet turn is waiting on the user — open todos do not revive it`)
+						} else 						if (open.length > 0) {
 							await targetedRecovery(sid, "stop-open-todos", buildOpenTodosReminder(open), "todoNudgeAttempts")
 						} else if (!w.completionSignaled) {
 							w.completionSignaled = true
@@ -6862,7 +6914,8 @@ export default define({
 									const hist = await loadMessages(sid)
 									for (const m of hist) {
 										if (msgRole(m) !== "user") continue
-										if (msgAt(m) <= w.lastInjectAt) continue
+										if (isOwnInjectedMessage(m)) continue
+								if (msgAt(m) <= w.lastInjectAt) continue
 										// Exclude our own prompts — they land
 										// shortly after the inject and must not
 										// be treated as a genuine user turn
