@@ -3585,6 +3585,7 @@ export default define({
 					rungFloor = w.workRetries
 					const prospectiveRetries = w.workRetries + 1
 					w.workRetries = prospectiveRetries
+					arDebug(`counter CLAIM sid=${short(sid)} ${rungFloor}->${prospectiveRetries} reason=${reason}`)
 					// At retry #7 (of 9 max for fast, 12 for slow), ask for a progress report
 					// so the model has a chance to report status before the hard limit
 					// stands it down. The prompt is a visible continue with explicit instructions.
@@ -3625,8 +3626,10 @@ export default define({
 					// release the claim so an unconsumed rung cannot advance the ordinal or
 					// reach the progress-report threshold. Strict equality: a concurrent rung
 					// that claimed AFTER us keeps its higher count untouched.
-					if (!delivered && rungFloor >= 0 && w.workRetries === rungFloor + 1)
+					if (!delivered && rungFloor >= 0 && w.workRetries === rungFloor + 1) {
+						arDebug(`counter ROLLBACK sid=${short(sid)} ${w.workRetries}->${rungFloor} reason=${reason}`)
 						w.workRetries = rungFloor
+					}
 					void syncCounters(sid, w)
 					w.recovering = false
 					if (!delivered) {
@@ -4651,6 +4654,7 @@ export default define({
 			// The retry count rides that budget: it counts the work done after a
 			// nudge, which can never outrun the continues of the episode, so the
 			// existing `lifetimeMaxContinues` setting (9) bounds it too.
+			arDebug(`counter RESET-user sid=${short(sid)} newest=${String(latest.text??"").slice(0,60).replace(/\n/g,"/")} at=${latest.at}`)
 			w.workRetries = 0
 			// A genuine user turn ends any quota stand-down loop.
 			w.quotaLoopCount = 0
@@ -7473,6 +7477,7 @@ export default define({
 					w.lifetimeContinues = typeof recObj.lifetimeContinues === "number" ? recObj.lifetimeContinues : 0
 					w.episodeRefires = typeof recObj.episodeRefires === "number" ? recObj.episodeRefires : 0
 					dbg(`${short(sid)} counters restored: workRetries=${w.workRetries} resumeAttempts=${w.resumeAttempts} lifetimeContinues=${w.lifetimeContinues}`)
+					arDebug(`counter RESTORE sid=${short(sid)} workRetries=${w.workRetries} resumeAttempts=${w.resumeAttempts}`)
 				}
 			} catch (e) {
 				dbg("counter restore failed:", e instanceof Error ? e.message : String(e))
