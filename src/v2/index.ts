@@ -251,12 +251,21 @@ interface SessionWatch {
 	/** How many times the model DID work after a nudge. The visible
 	 *  `retry #N`; it moves when the attempts reset, never with them. */
 	workRetries: number
+	/** Identity of this watch object, for arDebug provenance. A claim that
+	 *  reads 0 after a delivered #1 either lost its count or is a different
+	 *  watch object; the id in the counter lines distinguishes the two. */
+	watchId?: string
 	/** Lifetime stall continues this genuine user episode. Unlike
 	 * `resumeAttempts` (restarted by model text) this only resets on a
 	 * genuine user message, so a model that keeps answering "done" cannot
 	 * stretch 1/3 forever. Past the max the session stands down. */
 	lifetimeContinues: number
 	lastRetryAt: number
+	/** Dedup key for idle-level quota classification (drain-level provider
+	 * failure surfaced as session.idle outcome="failed" + error). One
+	 * handleRateLimitFailure per distinct failed event; cleared on a genuine
+	 * user message. See session.idle scanner. */
+	lastQuotaScannedKey?: string
 	/** Newest `session.retry.scheduled` for this session: the provider is
 	 * retrying this turn itself, so a stall that follows within
 	 * PROVIDER_RETRY_GRACE_MS is a transport fault, not model unresponsiveness. */
@@ -521,7 +530,8 @@ export interface AutoResumeOptions {
 	/** How long a SOFT completion latch (a stop phrase, done claim or celebration
 	 * inferred from text) survives without a genuine user message before it
 	 * re-opens once for a self-check. A HARD latch (task_complete tool, literal
-	 * TASK COMPLETE tail) never expires. Default 5 min; tests set it low. */
+	 * TASK COMPLETE tail) never expires on its own.
+	 * Default 5 min; tests set it low. */
 	completionLatchTtlMs?: number
 	/** Tool names the busy-stall path never interrupts (case-insensitive).
 	 * Default `["compress"]`: every tool gets the young-tool deferral, and
@@ -986,7 +996,10 @@ const COMPACTION_STALE_TTL_MS = 5 * 60_000
  * parks a working session behind one stop phrase until someone types — the exact
  * "stood down and never came back" failure (ses_e72df2be9ffe, 2026-10-30: latched
  * at 16:19:33 mid-turn, silent until the user wrote something 20+ min later).
- * A HARD latch (task_complete tool, or a literal TASK COMPLETE tail) never re-opens. */
+ * A HARD latch (task_complete tool, or a literal TASK COMPLETE tail) never
+ * expires on its own; only a genuine user message newer than the latch
+ * re-opens it (ses_da2fdd61 gap1/gap2, 2026-12-09 — expiry removed same day:
+ * it fired on finished sessions and fixed neither gap). */
 const COMPLETION_LATCH_TTL_MS = 5 * 60_000
 /** A `permission.asked` unanswered this long is treated as abandoned — stale-clear the flag. */
 const PERMISSION_STALE_TTL_MS = 30 * 60_000
@@ -1284,6 +1297,18 @@ function containsStopStatement(text: string): boolean {
  */
 function turnEndsWithCompletionClaim(text: string): boolean {
 	return endsWithCelebration(text) || containsStopStatement(text)
+}
+
+/**
+ * True when the tail text is the ACP plugin's compression notice rather than
+ * model output. ACP folds the conversation into block summaries mid-turn and
+ * the notice becomes the newest assistant text; every idle heuristic then
+ * judges harness noise and finds nothing to continue on, so the session sits
+ * silent until the user types (ses_d9760afa, 2026-12-12). A compression tail
+ * means the turn was cut mid-work: ask for the next step instead.
+ */
+function isCompressionNotice(text: string): boolean {
+	return /\[ACP\]\s*Compressed\b/.test(text)
 }
 
 
@@ -2090,6 +2115,7 @@ export default define({
 				w.subagentLoopAttempts ??= 0
 				w.subagentLoopCheckedAt ??= 0
 				w.workRetries ??= 0
+				w.watchId ??= Math.random().toString(36).slice(2, 8)
 				w.recoverGeneration ??= 0
 				w.lifetimeContinues ??= 0
 				w.inflightTools ??= new Map()
@@ -2106,6 +2132,7 @@ export default define({
 					resumeAttempts: 0,
 					episodeRefires: 0,
 					workRetries: 0,
+					watchId: Math.random().toString(36).slice(2, 8),
 				workSinceNudge: false,
 					lifetimeContinues: 0,
 					lastRetryAt: 0,
@@ -2189,6 +2216,7 @@ export default define({
 					recentToolCalls: [],
 				}
 				sessions.set(sid, w)
+				arDebug(`counter WATCH-NEW sid=${short(sid)} wid=${w.watchId} mod=${MODULE_INSTANCE}`)
 			}
 			return w
 		}
@@ -2371,6 +2399,7 @@ export default define({
 			w.completionSignaled = false
 			w.completionSignaledAt = 0
 			w.pendingRecoveryArmed = true  // arms the delayed timer so self-check delivers
+			arDebug(`counter LATCH-REOPEN sid=${short(sid)} wid=${w.watchId} kind=soft`)
 			log(
 				"warn",
 				`${short(sid)} soft completion latch older than ${Math.round(completionLatchTtlMs / 1000)}s with no user message — re-opening once for a self-check`,
@@ -2495,22 +2524,30 @@ export default define({
 		/** Shared quota guard: returns true if the session is rate-limited (caller should skip recovery). */
 		function quotaGuard(sid: string, w: SessionWatch, messages: unknown[]): boolean {
 			try {
-				const last = messages.length ? messages[messages.length - 1] : null
-				let qtype = ""
-				let qmsg = ""
-				if (last && msgRole(last) === "assistant") {
-					const qe = (last as { error?: unknown; info?: { error?: unknown } }).error ?? (last as { info?: { error?: unknown } }).info?.error
+				// A 429 can land on an `idle` record, not just an assistant one
+				// (Wrong ringtone session 2026-11-30 15:39Z: 81 minutes of silence
+				// because the post-user-message rate limit was never seen). Scan
+				// only records after the newest user message so a genuine turn
+				// resets the episode and old errors cannot re-arm it.
+				for (let i = messages.length - 1; i >= 0; i--) {
+					const m = messages[i] as { error?: unknown; info?: { error?: unknown } } | null | undefined
+					if (!m || typeof m !== "object") continue
+					if (msgRole(m) === "user") break
+					const qe = m.error ?? m.info?.error
+					if (!qe) continue
+					let qtype = ""
+					let qmsg = ""
 					if (typeof qe === "string") qmsg = qe
-					else if (qe && typeof qe === "object") {
+					else if (typeof qe === "object") {
 						qtype = String((qe as { name?: unknown; type?: unknown }).name ?? (qe as { type?: unknown }).type ?? "")
 						qmsg = String((qe as { message?: unknown }).message ?? "")
 					}
-					const qtxt = lastAssistantTextFrom(messages)
+					const qtxt = messageTextOf(m)
 					if (qtxt) qmsg = qmsg ? `${qmsg} ${qtxt}` : qtxt
-				}
-				if (isRateLimitError(qtype, qmsg)) {
-					handleRateLimitFailure(sid, w, qtype, qmsg)
-					return true
+					if (isRateLimitError(qtype, qmsg)) {
+						handleRateLimitFailure(sid, w, qtype, qmsg)
+						return true
+					}
 				}
 			} catch (e) {
 				dbg(`${short(sid)} quota guard failed: ${e instanceof Error ? e.message : String(e)}`)
@@ -2551,9 +2588,18 @@ export default define({
 				serveQuotaRung(sid, w, n, ladder)
 				return
 			}
-			// Already armed and cooldown not elapsed — skip re-arming to prevent
-			// duplicate quota-armed log entries and duplicate syncQuotaState calls.
+			// Cooldown still running. If a rung was already served, awaitingQuotaRetry
+			// is false: a fresh 429 must re-arm the watchdog gate so the NEXT rung
+			// fires when this cooldown ends. Without this the ladder stalls at the
+			// served rung forever (Wrong ringtone 2026-11-30: rung 2 -> silence).
+			// While an arm is already pending, keep the early return to avoid
+			// duplicate notices and syncQuotaState calls.
 			if (w.rateLimitedAt > 0 && now - w.rateLimitedAt < ladder[n]) {
+				if (!w.awaitingQuotaRetry) {
+					w.awaitingQuotaRetry = true
+					void syncQuotaState(sid, w)
+					log("info", `${short(sid)} rate-limit re-armed after served rung — next attempt ${n + 1}/${ladder.length}`)
+				}
 				return
 			}
 			if (w.rateLimitedAt === 0) w.rateLimitedAt = now
@@ -2839,15 +2885,18 @@ export default define({
 			}
 			if (!allowDuringSelfAbort && selfAbortActive(w)) {
 				dbg(`${short(sid)} injection refused — inside our own abort window`)
+				arSkip(sid, w, "inject", "self-abort-window")
 				return false
 			}
 			if (!allowDuringSelfAbort && w.status === "busy" && Date.now() - w.lastActivityAt < chunkTimeoutMs) {
 				dbg(`${short(sid)} injection refused — session busy and live (${Math.round((Date.now() - w.lastActivityAt) / 1000)}s since last event)`)
+				arSkip(sid, w, "inject", `busy-live ${Math.round((Date.now() - w.lastActivityAt) / 1000)}s`)
 				return false
 			}
 			const since = Date.now() - w.lastInjectAt
 			if (!allowDuringSelfAbort && w.lastInjectAt > 0 && since < injectIntervalMs) {
 				dbg(`${short(sid)} injection debounced — ${Math.round(since / 1000)}s since last (min ${injectIntervalMs / 1000}s)`)
+				arSkip(sid, w, "inject", `debounced ${Math.round(since / 1000)}s`)
 				return false
 			}
 			// Exact-duplicate anti-repeat (cattleprod-style soft skip, opt-in per
@@ -2868,6 +2917,7 @@ export default define({
 				w.lastAssistantText === w.prodAssistantSnapshot
 			) {
 				dbg(`${short(sid)} duplicate continue suppressed — identical text, no progress since last prod`)
+				arSkip(sid, w, "inject", "duplicate-memory")
 				return false
 			}
 			w.lastInjectAt = Date.now()
@@ -2877,9 +2927,11 @@ export default define({
 			// which must go through by construction.
 			if (!allowDuringSelfAbort && (await recentOwnProdInLog(sid, text))) {
 				dbg(`${short(sid)} duplicate continue suppressed — identical prod already in session log`)
+				arSkip(sid, w, "inject", "duplicate-log")
 				return false
 			}
 			const sent = await notifyAndPrompt(sid, text, notification, true, forceSynthetic)
+			arDebug(`inject sid=${short(sid)} wid=${w.watchId} ok=${sent} kind=${notification}`)
 			if (sent) {
 				w.lastProdText = text
 				w.completedSinceProd = 0
@@ -2944,6 +2996,15 @@ export default define({
 				// therefore looks idle. Don't drop its watch state out from under
 				// a shell that is still running.
 				if (openShellCount(sid) > 0) continue
+				const wDrop = sessions.get(sid)
+				// A live retry counter is an unfinished nudge episode. Dropping the
+				// watch loses the ordinal; ensureWatch starts it blank at #1.
+				if ((wDrop?.workRetries ?? 0) > 0) continue
+				// An armed claim timer increments this watch when it fires;
+				// dropping it now orphans the claim (timer re-resolve also
+				// guards this, cleanup simply must not create the orphan).
+				if (wDrop?.recoverTimer) continue
+				arDebug(`counter WATCH-DROP sid=${short(sid)} kind=idle-cleanup retries=${wDrop?.workRetries ?? 0} idleMs=${wDrop?.idleSince ? now - wDrop.idleSince : -1} mod=${MODULE_INSTANCE}`)
 				forgetShells(sid)
 				sessions.delete(sid)
 				cleaned++
@@ -3348,14 +3409,22 @@ export default define({
 		 * plain continue with backoff -> more attempts -> abort+resume escalation.
 		 */
 		async function recover(sid: string, reason: string): Promise<void> {
+			// A superseded instance must not arm new timers: its backoff
+			// callbacks outlive dispose and claim on orphaned watches.
+			if (!running) return
 			const w = ensureWatch(sid)
 			if (isPaused(sid)) {
 				dbg(`${short(sid)} paused — skipping recover (${reason})`)
+				arSkip(sid, w, "recover", `paused reason=${reason}`)
 				return
 			}
-			if (w.recovering || w.aborting || w.gaveUp || w.userCancelled || w.permissionPending) return
+			if (w.recovering || w.aborting || w.gaveUp || w.userCancelled || w.permissionPending) {
+				arSkip(sid, w, "recover", `guard recovering=${w.recovering} aborting=${w.aborting} gaveUp=${w.gaveUp} cancelled=${w.userCancelled} perm=${w.permissionPending} reason=${reason}`)
+				return
+			}
 			if (w.failureLoopLatched) {
 				dbg(`${short(sid)} failure loop latched — standing down until a genuine turn or fresh model output`)
+				arSkip(sid, w, "recover", "failure-loop-latched")
 				return
 			}
 			// Failure-driven recoveries with no model output between them mean the
@@ -3457,6 +3526,7 @@ export default define({
 			// injections the busy/live guard declined (ses_eae46bb9, 2026-10-19).
 			if (!providerFault && w.resumeAttempts >= profileMaxRetries) {
 				log("warn", `${short(sid)} giving up after ${profileMaxRetries} attempts (${reason}) mod=${MODULE_INSTANCE}`)
+				arDebug(`counter GAVEUP sid=${short(sid)} wid=${w.watchId} attempts=${profileMaxRetries} reason=${reason}`)
 				w.gaveUp = true
 				return
 			}
@@ -3501,6 +3571,17 @@ export default define({
 				// backoff outlives its own dispose (which is exactly how twin
 				// identical prods landed milliseconds apart).
 				if (!running) return
+				// The watch may have been dropped and replaced during the
+				// backoff delay (idle cleanup, revert, reload adoption).
+				// Claiming on the captured orphan increments a dead object
+				// while the live watch stays at 0, repeating retry #1
+				// (wid-proven 2026-12-08). Park this timer and re-detect
+				// against the live watch instead.
+				if (sessions.get(sid) !== w) {
+					arSkip(sid, w, "claim", "watch-replaced")
+					void recover(sid, reason)
+					return
+				}
 				try {
 					// Skip only if the session genuinely turned healthy again
 					// (a normal completion clears pendingRecoveryArmed) or the
@@ -3515,7 +3596,29 @@ export default define({
 					// orphan-abort path already reads history for exactly this
 					// reason.
 					const history = await loadMessages(sid)
-					noteInboundUserMessage(sid, w, history)
+					// Snapshot the durable counter record BEFORE
+					// noteInboundUserMessage runs (2026-12-07): that call can
+					// reset w.workRetries and overwrite the record with 0
+					// (syncCounters on reset). Reading afterwards would let a
+					// misclassified own prompt hide the very record the claim
+					// needs. Adoption below compares this snapshot against
+					// the reset timestamp, so a genuine reset still wins.
+					let recAt = 0
+					let recRetries = 0
+					let recErr = false
+					if (ctx.storage?.get) {
+						try {
+							const rec = (await ctx.storage.get(`${COUNTER_STATE_PREFIX}${sid}`)) as
+								| { at?: unknown; workRetries?: unknown }
+								| null
+								| undefined
+							recAt = typeof rec?.at === "number" ? rec.at : 0
+							recRetries = typeof rec?.workRetries === "number" ? rec.workRetries : 0
+						} catch {
+							recErr = true
+						}
+					}
+					const resetAt = noteInboundUserMessage(sid, w, history)
 					// A genuine user message newer than the arm means the user took
 					// over during the backoff wait — park this recovery, do not fire
 					// into their turn. Own prompts never advance lastGenuineUserAt,
@@ -3528,9 +3631,10 @@ export default define({
 					// 19:28). Equal timestamps mean same-sweep causality.
 					if (w.lastGenuineUserAt >= armedAt) {
 						dbg(`${short(sid)} genuine user message after arm — parking recovery`)
+						arSkip(sid, w, "claim", `user-after-arm lastGenuine=${w.lastGenuineUserAt} armed=${armedAt}`)
 						return
 					}
-					if (w.status === "idle" && !w.pendingRecoveryArmed) return // recovered by itself meanwhile
+					if (w.status === "idle" && !w.pendingRecoveryArmed) { arSkip(sid, w, "claim", "idle-no-pending-arm"); return } // recovered by itself meanwhile
 					// A turn sent to a busy session interrupts its in-flight step
 					// ("Step interrupted"). Never interrupt mid-compaction, and
 					// never interrupt a busy session that is still live (events
@@ -3538,10 +3642,12 @@ export default define({
 					// watchdog re-arms if it truly stalls.
 					if (w.compacting) {
 						dbg(`${short(sid)} mid-compaction at inject time — not interrupting`)
+						arSkip(sid, w, "claim", "compacting")
 						return
 					}
 					if (w.status === "busy" && Date.now() - w.lastActivityAt < chunkTimeoutMs) {
 						dbg(`${short(sid)} still busy and live at inject time (${Math.round((Date.now() - w.lastActivityAt) / 1000)}s since last event) — not interrupting`)
+						arSkip(sid, w, "claim", `busy-live ${Math.round((Date.now() - w.lastActivityAt) / 1000)}s`)
 						return
 					}
 					// Re-check the parent-wait guard: a child may have gone live
@@ -3549,6 +3655,7 @@ export default define({
 					// parent that is waiting on a subagent kills real work.
 					if (await parentWaitingOnSubagents(sid, new Set(await getActiveSessions()))) {
 						dbg(`${short(sid)} waiting on subagents at inject time — not interrupting`)
+						arSkip(sid, w, "claim", "subagents")
 						return
 					}
 					// Same re-check for user input: a question asked between
@@ -3556,6 +3663,7 @@ export default define({
 					// history already loaded above.
 					if (isWaitingOnUser(sid, w, history)) {
 						dbg(`${short(sid)} waiting on user input at inject time — not interrupting`)
+						arSkip(sid, w, "claim", "waiting-user")
 						return
 					}
 					// Count this fire now: the text below reads the count, and every
@@ -3582,10 +3690,36 @@ export default define({
 					// await, so two rungs scheduled in the same pass carry distinct
 					// prospective counts (+1 each) instead of both reading the same
 					// stale w.workRetries; the commit below only ever moves forward.
+					//
+					// Durable-record reconcile (2026-12-06, hardened 2026-12-07):
+					// adopt the pre-read snapshot when it is HIGHER than memory
+					// and NEWER than the episode boundary. The boundary is this
+					// call's reset timestamp when noteInboundUserMessage just
+					// reset (genuine or misclassified), else lastGenuineUserAt:
+					// a record from the previous episode predates a genuine
+					// reset and is rejected; a record written by our last
+					// delivered nudge postdates a misclassified reset of that
+					// same nudge and is adopted. The decision is logged every
+					// claim so a lost ordinal is provable from arDebug alone.
+					const recThreshold = resetAt ?? w.lastGenuineUserAt
+					const recAdopted = recAt > recThreshold && recRetries > w.workRetries
+					// Log only disagreements: agreement is the common case and
+					// silence keeps the log (and claim latency) lean.
+					if (recErr || recRetries !== w.workRetries) {
+						arDebug(
+							`counter RECONCILE-CHECK sid=${short(sid)} wid=${w.watchId} w=${w.workRetries} rec=${recRetries}@${recAt} thr=${recThreshold} err=${recErr} adopted=${recAdopted} mod=${MODULE_INSTANCE}`,
+						)
+					}
+					if (recAdopted) {
+						arDebug(
+							`counter RECONCILE sid=${short(sid)} wid=${w.watchId} ${w.workRetries}->${recRetries} (durable record newer than memory)`,
+						)
+						w.workRetries = recRetries
+					}
 					rungFloor = w.workRetries
 					const prospectiveRetries = w.workRetries + 1
 					w.workRetries = prospectiveRetries
-					arDebug(`counter CLAIM sid=${short(sid)} ${rungFloor}->${prospectiveRetries} reason=${reason}`)
+					arDebug(`counter CLAIM sid=${short(sid)} wid=${w.watchId} ${rungFloor}->${prospectiveRetries} reason=${reason} mod=${MODULE_INSTANCE}`)
 					// At retry #7 (of 9 max for fast, 12 for slow), ask for a progress report
 					// so the model has a chance to report status before the hard limit
 					// stands it down. The prompt is a visible continue with explicit instructions.
@@ -3771,6 +3905,7 @@ export default define({
 				// emptied for the new turn.
 				if (w.status !== "idle") {
 					dbg(`${short(sid)} pattern pass skipped — session is ${w.status}, not idle`)
+					arSkip(sid, w, "pattern-pass", `status=${w.status}`)
 					return
 				}
 				if (w.userCancelled) return
@@ -3784,9 +3919,9 @@ export default define({
 			kind: string,
 			prompt: string,
 			budgetKey: "toolTextAttempts" | "doneClaimAttempts" | "doneClaimOpenTodosAttempts" | "todoNudgeAttempts" | "intentNudgeAttempts" | "stuckToolAttempts",
-		) {
+		): Promise<boolean> {
 			const w = ensureWatch(sid)
-			if (w.recovering || w.userCancelled || w.permissionPending) return
+			if (w.recovering || w.userCancelled || w.permissionPending) return false
 			// Locked sessions skip the work, not just the send. Checking only at the
 			// injection choke point (injectOnceLocked) still burns these budgets: the pass
 			// marks its parts examined and sets its one-shot flag BEFORE sending, so a
@@ -3796,12 +3931,14 @@ export default define({
 				const locked = lockKind(w)
 				if (locked) {
 					dbg(`${short(sid)} locked (${locked}) — skipping ${kind} nudge`)
-					return
+					arDebug(`counter TARGETED-SKIP sid=${short(sid)} wid=${w.watchId} kind=${kind} reason=locked:${locked}`)
+					return false
 				}
 			}
 			if (w.compacting) {
 				dbg(`${short(sid)} mid-compaction — skipping ${kind} nudge`)
-				return
+				arDebug(`counter TARGETED-SKIP sid=${short(sid)} wid=${w.watchId} kind=${kind} reason=compacting`)
+				return false
 			}
 			// A session with a shell still running is working, not idle. A parent
 			// parked on a background job goes idle the moment the tool call returns
@@ -3810,24 +3947,27 @@ export default define({
 			const busyShells = openShellCount(sid)
 			if (busyShells > 0) {
 				dbg(`${short(sid)} ${busyShells} shell(s) still running — skipping ${kind} nudge`)
-				return
+				arDebug(`counter TARGETED-SKIP sid=${short(sid)} wid=${w.watchId} kind=${kind} reason=shells:${busyShells}`)
+				return false
 			}
 			if (selfAbortActive(w)) {
 				dbg(`${short(sid)} self-abort in flight — skipping ${kind} nudge`)
-				return
+				arDebug(`counter TARGETED-SKIP sid=${short(sid)} wid=${w.watchId} kind=${kind} reason=self-abort`)
+				return false
 			}
 			if (continuesInWindow(w) >= baseLoopMaxContinues) {
 				log("warn", `${short(sid)} loop guard before ${kind} nudge — abort+resume`)
 				await tryAbortAndResume(sid, w)
 				w.continueTimestamps = []
-				return
+				return false
 			}
-			if (lifetimeExhausted(sid, w)) return
+			if (lifetimeExhausted(sid, w)) { arDebug(`counter TARGETED-SKIP sid=${short(sid)} wid=${w.watchId} kind=${kind} reason=lifetime`); return false }
 			recordContinue(sid)
 			syncCounters(sid, w)
 			if (w[budgetKey] >= maxRetries) {
 				dbg(`${short(sid)} ${kind} budget exhausted`)
-				return
+				arDebug(`counter TARGETED-SKIP sid=${short(sid)} wid=${w.watchId} kind=${kind} reason=budget`)
+				return false
 			}
 			// Port of v1 e1b8374 ("Fix todoNudgeAttempts burning retries on failed
 			// sends"): only count an attempt once the prompt actually landed. A
@@ -3844,9 +3984,11 @@ export default define({
 				w[budgetKey] = attemptNum
 				touch(sid)
 				markBusy(sid)
-			} else {
-				dbg(`${short(sid)} ${kind} nudge not delivered — attempt ${attemptNum} not counted`)
+				return true
 			}
+			dbg(`${short(sid)} ${kind} nudge not delivered — attempt ${attemptNum} not counted`)
+			arDebug(`counter TARGETED-SKIP sid=${short(sid)} wid=${w.watchId} kind=${kind} reason=inject-failed`)
+			return false
 		}
 
 		// ---------------------------------------------------------------------
@@ -4247,10 +4389,17 @@ export default define({
 				appendFileSync(AR_DEBUG_LOG, `${new Date().toISOString()} ${msg}\n`, "utf8")
 			} catch {}
 		}
+		/** One line per silent stand-down decision, into the permanent log. */
+		const arSkip = (sid: string, w: SessionWatch, where: string, why: string) =>
+			arDebug(`skip sid=${short(sid)} wid=${w.watchId} at=${where} why=${why}`)
 		// --- AR_DEBUG_PATCH:v2 END ---
 		async function instantResumeAfterNonUserInterrupt(sid: string, reason: string, interruptedAt: number): Promise<void> {
 			arDebug(`instantResume SKIP reason=${JSON.stringify(reason)} not in allowlist`)
-			if (reason !== "shutdown" && reason !== "superseded" && reason !== "inactivity" && reason !== "user") return
+			if (reason !== "shutdown" && reason !== "superseded" && reason !== "inactivity" && reason !== "user" && reason !== undefined) {
+				arDebug(`instantResume NOT-IN-ALLOWLIST sid=${short(sid)} reason=${JSON.stringify(reason)}`)
+				arDebug(`instantResume RETURN not-in-allowlist sid=${short(sid)}`)
+				return
+			}
 			const w = ensureWatch(sid)
 			arDebug(`instantResume ENTER sid=${short(sid)} reason=${JSON.stringify(reason)} recovering=${w.recovering} userCancelled=${w.userCancelled} completionSignaled=${w.completionSignaled} completionHard=${w.completionHard} instantFired=${w.instantInterruptResumeFired}`)
 			// Refresh from history FIRST so a genuine new user message (new
@@ -4262,54 +4411,103 @@ export default define({
 			noteInboundUserMessage(sid, w, messages)
 			const sharedFired = firedSet()
 			arDebug(`instantResume SKIP one-shot already fired sid=${short(sid)}`)
-			if (w.instantInterruptResumeFired || sharedFired.has(sid)) return
+			if (w.instantInterruptResumeFired || sharedFired.has(sid)) {
+				arDebug(`instantResume RETURN one-shot already fired sid=${short(sid)}`)
+				return
+			}
 			arDebug(`instantResume SKIP latch sid=${short(sid)} userCancelled=${w.userCancelled} gaveUp=${w.gaveUp} permissionPending=${w.permissionPending} failureLoopLatched=${w.failureLoopLatched}`)
-			if ((reason !== "user" && w.userCancelled) || w.gaveUp || w.permissionPending || w.failureLoopLatched) return
+			if ((reason !== "user" && reason !== undefined && w.userCancelled) || w.gaveUp || w.permissionPending || w.failureLoopLatched) {
+				arDebug(`instantResume RETURN latch sid=${short(sid)}`)
+				return
+			}
 			arDebug(`instantResume SKIP completion sid=${short(sid)} signaled=${w.completionSignaled} hard=${w.completionHard}`)
-			if (w.completionSignaled || w.completionHard) return
+			if (w.completionSignaled || w.completionHard) {
+				arDebug(`instantResume RETURN completion sid=${short(sid)}`)
+				return
+			}
 			arDebug(`instantResume SKIP recovering sid=${short(sid)} reason=${JSON.stringify(reason)}`)
-			if (w.recovering) return
+			if (w.recovering) {
+				arDebug(`instantResume RETURN recovering sid=${short(sid)}`)
+				return
+			}
 			{
 				const kind = lockKind(w)
 				if (kind) {
 					arDebug(`instantResume SKIP lock sid=${short(sid)} kind=${kind}`)
+					arDebug(`instantResume RETURN locked sid=${short(sid)} kind=${kind}`)
 					dbg(`${short(sid)} locked (${kind}) — refusing instant resume after interruption`)
 					return
 				}
 			}
 			arDebug(`instantResume SKIP compacting/selfAbort sid=${short(sid)} compacting=${w.compacting}`)
-			if (w.compacting || selfAbortActive(w)) return
+			if (w.compacting || selfAbortActive(w)) {
+				arDebug(`instantResume RETURN compacting/selfAbort sid=${short(sid)}`)
+				return
+			}
+			// Only opencode's OWN interruption-recovery message means the turn
+			// already resumed. A genuine user message followed by a normal
+			// answer must NOT suppress the one-shot (Echo Bluetooth session,
+			// 2026-11-29 21:44Z): the next stop still needs a continue.
+			arDebug(`instantResume SKIP syntheticRecovery sid=${short(sid)}`)
+			let newestUserText: string | undefined
+			for (let i = messages.length - 1; i >= 0; i--) {
+				const m = messages[i] as { role?: unknown; type?: unknown } | null | undefined
+				if (m && typeof m === "object" && msgRole(m) === "user") {
+					newestUserText = messageTextOf(m)
+					break
+				}
+			}
+			if (isSyntheticInterrupt(newestUserText)) {
+				arDebug(`instantResume RETURN syntheticRecovery sid=${short(sid)}`)
+				return
+			}
 			arDebug(`instantResume SKIP takeover sid=${short(sid)} userCancelled=${w.userCancelled} lastGenuineUserAt=${w.lastGenuineUserAt} interruptedAt=${interruptedAt}`)
-			if ((reason !== "user" && w.userCancelled) || w.lastGenuineUserAt >= interruptedAt) return
-			if (reason === "user") {
+			if ((reason !== "user" && reason !== undefined && w.userCancelled) || w.lastGenuineUserAt >= interruptedAt) {
+				arDebug(`instantResume RETURN takeover sid=${short(sid)}`)
+				return
+			}
+			if (reason === "user" || reason === undefined) {
 				w.userCancelled = false
 				w.userCancelledAt = 0
 				markIdle(sid)
 			}
 			arDebug(`instantResume SKIP waitingOnUser sid=${short(sid)}`)
-			if (isWaitingOnUser(sid, w, messages)) return
+			if (isWaitingOnUser(sid, w, messages)) {
+				arDebug(`instantResume RETURN waitingOnUser sid=${short(sid)}`)
+				return
+			}
 			// A turn that ended with a completion claim is done, not interrupted
 			// mid-work — never restart it. Check the literal last line explicitly
 			// so a trailing TASK COMPLETE cannot slip through the pattern check.
 			const tail = w.lastAssistantText || lastAssistantTextFrom(messages)
 			arDebug(`instantResume SKIP completionClaimTail sid=${short(sid)}`)
-			if (tail && turnEndsWithCompletionClaim(tail)) return
+			if (tail && turnEndsWithCompletionClaim(tail)) {
+				arDebug(`instantResume RETURN completionClaimTail sid=${short(sid)}`)
+				return
+			}
 			const lastLine = stripBoundaryMarkers(tail).split("\n").map((l) => l.trim()).filter((l) => l.length > 0).pop() ?? ""
 			arDebug(`instantResume SKIP taskCompleteLastLine sid=${short(sid)}`)
-			if (/\btask\s+complete(d)?\b[.!]*$/i.test(lastLine)) return
+			if (/\btask\s+complete(d)?\b[.!]*$/i.test(lastLine)) {
+				arDebug(`instantResume RETURN taskCompleteLastLine sid=${short(sid)}`)
+				return
+			}
 			// Budget: this instant continue is the episode's first, so it counts
 			// toward the shared loop window and lifetime cap like any other.
 			arDebug(`instantResume SKIP budget sid=${short(sid)} continues=${continuesInWindow(w)}`)
-			if (continuesInWindow(w) >= baseLoopMaxContinues || lifetimeExhausted(sid, w)) return
+			if (continuesInWindow(w) >= baseLoopMaxContinues || lifetimeExhausted(sid, w)) {
+				arDebug(`instantResume RETURN budget sid=${short(sid)}`)
+				return
+			}
 			w.instantInterruptResumeFired = true
 			firedSet().set(sid, Date.now())
 			recordContinue(sid)
 			syncCounters(sid, w)
+			arDebug(`instantResume FIRED sid=${short(sid)} reason=${JSON.stringify(reason)}`)
 			log("info", `${short(sid)} instant resume after interruption (${reason}) — one-shot before stall timeout`)
 			const ok = await injectOnce(sid, opts.continuePrompt ?? SAFE_EMPTY_IDLE_PROMPT, "interruption — instant resume")
 			arDebug(`instantResume inject sid=${short(sid)} ok=${ok}`)
 			if (ok) {
-				if (reason === "user") {
+				if (reason === "user" || reason === undefined) {
 					w.userCancelled = false
 					w.userCancelledAt = 0
 				}
@@ -4485,9 +4683,16 @@ export default define({
 			}
 		}
 
-		function noteInboundUserMessage(sid: string, w: SessionWatch, messages: unknown[]): void {
+		/** Returns the reset message's timestamp when this call reset the
+		 * episode counters, undefined otherwise. The recover timer uses it to
+		 * reconcile against the durable record read BEFORE this call (see the
+		 * claim path): a misclassified own prompt must not be able to zero
+		 * memory and record and then hide behind the zeroed record. */
+		function noteInboundUserMessage(sid: string, w: SessionWatch, messages: unknown[]): number | undefined {
 			rememberOwnPrompts(w, messages)
-			let latest: { id?: string; at?: number; text?: string } | null = null
+			let latest: { id?: string; at?: number; text?: string; description?: unknown } | null = null
+			let ownAt: number | null = null
+			let skippedOwn = false
 			for (let i = messages.length - 1; i >= 0; i--) {
 				const m = messages[i] as {
 					id?: string
@@ -4496,19 +4701,50 @@ export default define({
 					time?: { created?: number }
 					info?: { time?: { created?: number }; role?: string }
 					content?: Array<{ type?: string; text?: string }>
+					description?: unknown
 					text?: string
 				}
 				const isUser = msgRole(m) === "user"
 				if (!isUser) continue
 				const text = messageTextOf(m)
-				latest = { id: typeof m.id === "string" ? m.id : undefined, at: m.time?.created ?? m.info?.time?.created, text }
+				const at = m.time?.created ?? m.info?.time?.created
+				const description = m.description
+				// Our own injections are user-shaped messages too. They must not
+				// hide the genuine messages that arrived just before them: walk
+				// back instead of stopping on the own one (2026-12-11: the
+				// instant-resume continue landed right after the user's turn, the
+				// arbiter stopped on it, and the next stall claimed retry #3 as
+				// the first nudge of the episode).
+				const ownText = typeof text === "string" ? text.trimStart() : undefined
+				const own =
+					(ownText !== undefined && ownText.length > 0 &&
+						(w.ownPromptTexts.includes(ownText) || w.ownPromptTexts.some((t) => t.trimStart() === ownText))) ||
+					looksLikeOwnPrompt(ownText ?? text) ||
+					(typeof description === "string" && description.startsWith("auto-resume:")) ||
+					(typeof at === "number" && w.lastInjectAt > 0 && at >= w.lastInjectAt && at - w.lastInjectAt < OWN_PROMPT_TIME_MS &&
+						!(typeof text === "string" && text.length > 0))
+				if (own) {
+					// Remember where the own burst is: only a genuine message from
+					// the SAME turn (seconds before our injection) may be picked
+					// up behind it. A message minutes older was already handled
+					// and must not be re-armed by a stale own prompt (2026-10-30
+					// regression tests own-prompt-reload/own-desc-reload).
+					if (ownAt === null && typeof at === "number") ownAt = at
+					skippedOwn = true
+					continue
+				}
+				if (ownAt !== null && (typeof at !== "number" || ownAt - at > OWN_PROMPT_TIME_MS)) break
+				latest = { id: typeof m.id === "string" ? m.id : undefined, at, text, description }
 				break
 			}
-			if (!latest) return
+			if (!latest) {
+				if (skippedOwn) dbg(`${short(sid)} newest user message is our own prompt — not re-arming budgets`)
+				return undefined
+			}
 			const isNew = latest.id
 				? latest.id !== w.lastUserMessageID
 				: typeof latest.at === "number" && latest.at > w.lastUserMessageSeenAt
-			if (!isNew) return
+			if (!isNew) return undefined
 			w.lastUserMessageID = latest.id
 			if (typeof latest.at === "number") w.lastUserMessageSeenAt = latest.at
 			// Our own injections travel the visible channel as real user messages.
@@ -4521,29 +4757,8 @@ export default define({
 			// carry user messages with no readable body (content null), which
 			// defeats text matching, but our prompt always lands within seconds
 			// of the inject on the same box clock.
-			const ownByText = typeof latest.text === "string" && latest.text.length > 0 && w.ownPromptTexts.includes(latest.text)
-			// The prompt body itself says who wrote it. This survives a plugin
-			// reload, where the in-memory own-prompt record starts empty.
-			const ownByShape = looksLikeOwnPrompt(latest.text)
-			// Synthetic injections carry a durable `auto-resume:` description but
-			// their body is redacted / not a known shape (done-claim details).
-			const ownByDesc = typeof latest.description === "string" && latest.description.startsWith("auto-resume:")
-			const ownByTime =
-				typeof latest.at === "number" &&
-				w.lastInjectAt > 0 &&
-				latest.at >= w.lastInjectAt &&
-				latest.at - w.lastInjectAt < OWN_PROMPT_TIME_MS
-			// ownByTime alone is too permissive: a genuine user message arriving
-			// within OWN_PROMPT_TIME_MS of our injection would be misidentified as
-			// our own prompt, skipping the workRetries reset and breaking the
-			// retry counter (I1 audit, 2026-10-23). Only trust ownByTime when
-			// there is no readable body (content null projection) AND the message
-			// arrived on our inject clock.
-			const ownByTimeOnly = ownByTime && !(typeof latest.text === "string" && latest.text.length > 0)
-			if (ownByText || ownByShape || ownByDesc || ownByTimeOnly) {
-				dbg(`${short(sid)} newest user message is our own prompt — not re-arming budgets`)
-				return
-			}
+			// latest is already the newest NON-own user message (the loop above
+			// skips our injections), so no own re-classification is needed here.
 			if (isSyntheticInterrupt(latest.text)) {
 				if (w.userCancelled) {
 					w.userCancelledAt = typeof latest.at === "number" ? latest.at : Date.now()
@@ -4551,7 +4766,7 @@ export default define({
 					w.userCancelledAt = latest.at
 				}
 				dbg(`${short(sid)} synthetic interruption-recovery message — keeping userCancelled latched`)
-				return
+				return undefined
 			}
 			if (w.doneClaimAttempts > 0 || w.doneClaimOpenTodosAttempts > 0) {
 				dbg(`${short(sid)} new user message — re-arming the done-claim budgets`)
@@ -4622,7 +4837,8 @@ export default define({
 				w.completionHard &&
 				(typeof latest.at !== "number" || latest.at > w.completionSignaledAt)
 			) {
-				w.completionHard = false
+				arDebug(`counter LATCH-CLEAR sid=${short(sid)} wid=${w.watchId} kind=hard-user`)
+			w.completionHard = false
 				dbg(`${short(sid)} genuine new user message — re-opening hard completion latch`)
 			}
 			if (w.completionSignaled) {
@@ -4641,6 +4857,8 @@ export default define({
 			// The user owns the turn now: a retry scheduled before their message
 			// no longer describes what a stall after it means.
 				w.instantInterruptResumeFired = false
+				// Safe fix A: allow a fresh quota scan on the next idle of this new episode.
+				w.lastQuotaScannedKey = undefined
 				const firedAt = firedSet().get(sid)
 				if (firedAt === undefined || (typeof latest.at === "number" && latest.at > firedAt)) firedSet().delete(sid)
 			w.providerRetryAt = 0
@@ -4654,7 +4872,7 @@ export default define({
 			// The retry count rides that budget: it counts the work done after a
 			// nudge, which can never outrun the continues of the episode, so the
 			// existing `lifetimeMaxContinues` setting (9) bounds it too.
-			arDebug(`counter RESET-user sid=${short(sid)} newest=${String(latest.text??"").slice(0,60).replace(/\n/g,"/")} at=${latest.at}`)
+			arDebug(`counter RESET-user sid=${short(sid)} wid=${w.watchId} newest=${String(latest.text??"").slice(0,60).replace(/\n/g,"/")} at=${latest.at}`)
 			w.workRetries = 0
 			// A genuine user turn ends any quota stand-down loop.
 			w.quotaLoopCount = 0
@@ -4662,6 +4880,14 @@ export default define({
 			if (ctx.storage?.remove) {
 				ctx.storage.remove(`${COUNTER_STATE_PREFIX}${sid}`).catch(() => {})
 			}
+			// Also overwrite the record with the reset values. `remove` is
+			// optional and its failure is swallowed, so a host without a
+			// working remove kept the previous episode's high record: a reload
+			// then restored retry #N and the first nudge of the new episode
+			// read above #1 (I1, 2026-12-05; the live record still held
+			// workRetries=1 from 15:14 after resets at 16:26+). A zero record
+			// restores zero, so either outcome of the remove/set race is safe.
+			void syncCounters(sid, w)
 			// And it re-opens a stood-down session: the stall gaveUp latch
 			// clears on genuine user takeovers, never on transitions.
 			w.gaveUp = false
@@ -4676,6 +4902,21 @@ export default define({
 			// user message re-suggest the same stale errors (2026-10-04: one
 			// bash suggestion per message, long after the model moved to shell).
 			// New error parts still count fresh toward the threshold.
+			return w.lastGenuineUserAt
+		}
+
+		/** Read history and run the inbound-message arbiter, best effort. Used
+		 * where the context is about to be replaced (compaction) or may hide a
+		 * message (reload), so the episode counters stay in step with the
+		 * transcript. Never throws: the caller's event handling must not fail. */
+		function noteHistoryBestEffort(sid: string, w: SessionWatch): void {
+			void (async () => {
+				try {
+					noteInboundUserMessage(sid, w, await loadMessages(sid))
+				} catch {
+					/* best effort */
+				}
+			})()
 		}
 
 		/** Registered tool names, cached briefly — the registry only changes when a
@@ -5129,6 +5370,7 @@ export default define({
 							w.completionSignaled = true
 							w.completionSignaledAt = Date.now()
 							w.completionHard = true
+							arDebug(`counter LATCH-SET sid=${short(sid)} wid=${w.watchId} kind=hard-tool`)
 							log("info", `${short(sid)} task_complete called, ${(await isSubAgentSession(sid)) ? "subagent" : "agent"} done`)
 							w.taskCompleteSignals++
 							if (w.taskCompleteSignals === 2) return { content: TASK_COMPLETE_REPEAT_WARNING }
@@ -5191,6 +5433,7 @@ export default define({
 					w.completionSignaled = true
 					w.completionSignaledAt = Date.now()
 					w.completionHard = true
+					arDebug(`counter LATCH-SET sid=${short(sid)} wid=${w.watchId} kind=hard-tool`)
 					w.taskCompleteSignals = 0
 					w.taskCompleteOverrides = 0
 					log("info", `${short(sid)} task_complete called, ${(await isSubAgentSession(sid)) ? "subagent" : "agent"} done`)
@@ -5296,6 +5539,7 @@ export default define({
 							w.completionSignaled = true
 							w.completionSignaledAt = Date.now()
 							w.completionHard = /\btask\s+complete(d)?\b[.!]*$/i.test(stripBoundaryMarkers(tailText).split("\n").map((l) => l.trim()).filter((l) => l.length > 0).pop() ?? "")
+							arDebug(`counter LATCH-SET sid=${short(sid)} wid=${w.watchId} kind=${w.completionHard ? "hard-tail" : "soft-tail"}`)
 							log("info", `${short(sid)} turn ends with a completion claim inside the activity window — latching completion, standing down`)
 						}
 					} else {
@@ -5326,6 +5570,16 @@ export default define({
 						void inspectOnIdle(sid, "pattern")
 					}, waitMs)
 				}
+				return
+			}
+
+			// The tail is the ACP compression notice, not a model answer: the
+			// turn was folded mid-work and ended right after the block. Every
+			// heuristic below would read harness noise and stay silent, which is
+			// how ses_d9760afa sat idle until the user typed. Treat it as
+			// unfinished work and ask for the next step (budgeted, guarded).
+			if (isCompressionNotice(text)) {
+				await targetedRecovery(sid, "compression-tail", opts.continuePrompt ?? SAFE_CONTINUE_PROMPT, "intentNudgeAttempts")
 				return
 			}
 
@@ -5414,6 +5668,7 @@ export default define({
 					w.completionSignaled = true
 					w.completionSignaledAt = Date.now()
 					w.completionHard = /\btask\s+complete(d)?\b[.!]*$/i.test(stripBoundaryMarkers(text).split("\n").map((l) => l.trim()).filter((l) => l.length > 0).pop() ?? "")
+					arDebug(`counter LATCH-SET sid=${short(sid)} wid=${w.watchId} kind=${w.completionHard ? "hard-tail" : "soft-tail"}`)
 					log("info", `${short(sid)} turn ends with an explicit stop and no open todos — latching completion, not nudging`)
 				} else {
 					dbg(`${short(sid)} completion already latched — skipping`)
@@ -5716,7 +5971,9 @@ export default define({
 						const p = content[j]!
 						const t = (p.type as string) ?? ""
 						if (!(t === "tool_use" || t === "tool" || t === "tool_call" || t.startsWith("tool"))) continue
-						sigs.push(stableToolFingerprint((p.name as string) ?? "unknown", p.input ?? p.arguments ?? p.args))
+						// v2 stores tool arguments at state.input, not on the part.
+						// Name-only fingerprints made every grep/read look identical.
+						sigs.push(stableToolFingerprint((p.name as string) ?? "unknown", p.input ?? (p as { state?: { input?: unknown } }).state?.input ?? p.arguments ?? p.args))
 					}
 				}
 				if (sigs.length < 5) return false
@@ -6098,12 +6355,15 @@ export default define({
 									dbg(`${short(sid)} soft completion latch expired — re-opening for one self-check`)
 								} else {
 									dbg(`${short(sid)} completion latched — skipping stall detection`)
+									arSkip(sid, w, "idle-stall", `completion-latched hard=${w.completionHard}`)
 								}
 							} else if (!isWaitingOnUser(sid, w, history)) {
+								// (logged on the negative branches below)
 								if (w.compacting) {
 									dbg(`${short(sid)} mid-compaction — skipping stall detection`)
 								} else if (await hasYoungUnfinishedWork(sid, now)) {
 									dbg(`${short(sid)} tool call still unfinished in history — working, not stalled`)
+									arSkip(sid, w, "idle-stall", "young-unfinished-work")
 								} else if (await parentWaitingOnSubagents(sid, activeSet)) {
 									dbg(`${short(sid)} waiting on subagents — skipping stall detection`)
 								} else {
@@ -6209,6 +6469,7 @@ export default define({
 						dbg(`${short(sid)} soft completion latch expired — re-opening for one self-check`)
 					} else {
 						dbg(`${short(sid)} completion latched — skipping stall detection`)
+						arSkip(sid, w, "busy-stall", `completion-latched hard=${w.completionHard}`)
 						continue
 					}
 				}
@@ -6343,6 +6604,7 @@ export default define({
 				// read happens only when they show nothing.
 				if (await hasYoungUnfinishedWork(sid, now)) {
 					dbg(`${short(sid)} tool call still unfinished in history — working, not stalled`)
+					arSkip(sid, w, "busy-stall", "young-unfinished-work")
 					continue
 				}
 				// A parent that dispatched a task tool and then went quiet is often
@@ -6415,7 +6677,17 @@ export default define({
 	// this one skipped — whereas overlapping means two evaluators can both decide a
 	// stall is real and both recover it.
 	let watchdogBusy = false
+	// Start at boot time so the first heartbeat lands 120s in, not on tick 1.
+	let lastHeartbeatAt = Date.now()
 	const watchdog = setInterval(() => {
+		// Liveness heartbeat into arDebug (2026-12-07): proves a plugin
+		// instance was alive and how many sessions it watched, so "no records
+		// until after the incident" is distinguishable from "instance dead".
+		const nowHb = Date.now()
+		if (nowHb - lastHeartbeatAt >= 120_000) {
+			lastHeartbeatAt = nowHb
+			arDebug(`heartbeat mod=${MODULE_INSTANCE} watched=${sessions.size}`)
+		}
 		if (watchdogBusy) {
 			dbg("watchdog sweep still running — skipping this tick")
 			return
@@ -6952,9 +7224,14 @@ export default define({
 								// this fallback path caused false drops when ownRung
 								// was misclassified mid-episode.
 								w.emptyIdleNudged = false
-								if (ctx.storage?.remove) {
-									ctx.storage.remove(`${COUNTER_STATE_PREFIX}${sid}`).catch(() => {})
-								}
+								// Do NOT remove the persisted resume-counters record here.
+								// `workRetries` is reset ONLY on a confirmed genuine user
+								// message (noteInboundUserMessage removes the record there,
+								// line ~4701). `!ownRung` also fires on provider-retry /
+								// non-genuine execution.started; dropping the durable record
+								// lets a reload restore retry #1 mid-episode (I2). The
+								// persisted record already mirrors in-memory w.workRetries
+								// via syncCounters, which re-persists it on the next recover.
 							}
 							// Drop the durable arm with the in-memory one. This delete is
 							// what lets restore skip the history read: no record means the
@@ -7023,6 +7300,46 @@ export default define({
 						dbg(`${short(sid)} idle after plugin-initiated abort — skipping targeted recovery`)
 						return
 					}
+					// SAFE FIX A (auto-resume-only): a drain-level provider failure
+					// is surfaced as session.idle with outcome="failed" + error
+					// (e.g. error.type="provider.free-limit", message "Free usage
+					// limit reached…", status 429, response body FreeUsageLimitError),
+					// NOT as session.step.failed / session.execution.failed. The
+					// quota classifier would never see it. Read the idle event's own
+					// payload; if it is a *rate-limit* failure, arm the existing
+					// quota ladder (handleRateLimitFailure) and do NOT fall through
+					// to stall recovery, which would retry into a banned model.
+					// Aborts are NOT quota (isAbortError first); never-retry text
+					// excluded; paused/self-abort already handled above.
+					if (!isPaused(sid) && !w.aborting) {
+						const idleData = (ev as { data?: unknown })?.data as Record<string, unknown> | undefined
+						const idleFailed =
+							idleData?.outcome === "failed" ||
+							idleData?.outcome === "error" ||
+							(idleData?.error !== undefined && idleData?.error !== null)
+						if (idleFailed) {
+							const err = (idleData?.error && typeof idleData.error === "object" ? idleData.error : idleData) as Record<string, unknown>
+							const errType = String(err?.type ?? err?.name ?? idleData?.errorType ?? "")
+							const errMsg = String(
+								err?.message ??
+									(err?.data && typeof err.data === "object" ? (err.data as Record<string, unknown>).message : undefined) ??
+									(err?.response && typeof err.response === "object"
+										? ((err.response as Record<string, unknown>).body ?? (err.response as Record<string, unknown>).message)
+										: undefined) ??
+									err?.detail ??
+									""
+							)
+							if (!isAbortError(errType, errMsg) && !NEVER_RETRY_RE.test(errMsg) && isRateLimitError(errType, errMsg)) {
+								const key = `idle:${errType}:${errMsg.slice(0, 160)}`
+								if (w.lastQuotaScannedKey !== key) {
+									w.lastQuotaScannedKey = key
+									arDebug(`quota idle-scan sid=${short(sid)} errType=${JSON.stringify(errType)} errMsg=${JSON.stringify(errMsg.slice(0, 160))}`)
+									handleRateLimitFailure(sid, w, errType, errMsg)
+								}
+								return
+							}
+						}
+					}
 					// Arm the orphan watch. A subagent going idle is only interesting because
 					// of what it leaves behind: when the busy count drops from more than one
 					// to exactly one, the survivor is a parent whose children have all gone
@@ -7071,8 +7388,8 @@ export default define({
 					// A non-user interruption (shutdown/superseded/inactivity) must
 					// not leave the session sitting idle for the whole stall timeout.
 					// Fire one immediate, fully-guarded continue before that wait.
-					arDebug(`interrupt EVENT sid=${short(sid)} reason=${JSON.stringify(reason)} mine=${mine} userCancelled=${w.userCancelled} recovering=${w.recovering} willCall=${!mine && !w.userCancelled && !!reason}`)
-					if (!mine && (!w.userCancelled || reason === "user") && reason) {
+					arDebug(`interrupt EVENT sid=${short(sid)} reason=${JSON.stringify(reason)} mine=${mine} userCancelled=${w.userCancelled} recovering=${w.recovering} willCall=${!mine && (!w.userCancelled || reason === "user" || reason === undefined)}`)
+					if (!mine && (!w.userCancelled || reason === "user" || reason === undefined)) {
 						void instantResumeAfterNonUserInterrupt(sid, reason, Date.now())
 					}
 					// Cancel any queued/delayed nudge: a pre-armed recovery must
@@ -7089,6 +7406,7 @@ export default define({
 				case "session.deleted": {
 					const sid = sidOf(ev)
 					if (!sid) return
+					arDebug(`counter WATCH-DROP sid=${short(sid)} kind=session-deleted retries=${sessions.get(sid)?.workRetries ?? 0} mod=${MODULE_INSTANCE}`)
 					forgetShells(sid)
 					sessions.delete(sid)
 					return
@@ -7118,6 +7436,7 @@ export default define({
 				case "session.revert.committed": {
 					const sid = sidOf(ev)
 					if (!sid) return
+					arDebug(`counter WATCH-DROP sid=${short(sid)} kind=revert retries=${sessions.get(sid)?.workRetries ?? 0} mod=${MODULE_INSTANCE}`)
 					forgetShells(sid)
 					sessions.delete(sid)
 					return
@@ -7133,6 +7452,15 @@ export default define({
 						w.compactionStartedAt = Date.now()
 						log("info", `${short(sid)} compaction started — auto-resume recovery suspended until it ends`)
 					}
+					// Compaction REPLACES older conversation with a summary
+					// (opencode.ai/docs/compaction), so a genuine user message
+					// that arrived just before it disappears from
+					// session.context() and the episode reset would never run:
+					// the next claim then carries the previous episode's retry
+					// ordinal (I1: first nudge read retry #2, 2026-12-04).
+					// Read NOW, while the pre-compaction history is still the
+					// context, and run the same arbiter a live message uses.
+					noteHistoryBestEffort(sid, w)
 					touch(sid)
 					return
 				}
@@ -7146,6 +7474,9 @@ export default define({
 						w.compactionStartedAt = null
 						log("info", `${short(sid)} compaction ${ev.type.endsWith("failed") ? "failed" : "ended"} — guard cleared`)
 					}
+					// Same read on the exit: whatever the summary kept is still
+					// visible here, and noting it late is better than never.
+					noteHistoryBestEffort(sid, w)
 					touch(sid)
 					return
 				}
@@ -7433,20 +7764,32 @@ export default define({
 		let running = true
 		const eventAbort = new AbortController()
 		const pump = async () => {
-			try {
-				const stream = ctx.event.subscribe({ signal: eventAbort.signal })
-				for await (const raw of stream) {
-					if (!running) return
-					const ev = raw as unknown as V2Event
-					if (!ev || typeof ev.type !== "string") continue
-					try {
-						handleEvent(ev)
-					} catch (e) {
-						dbg("handler error:", e instanceof Error ? e.message : String(e))
+			let backoffMs = 250
+			while (running) {
+				let sawEvent = false
+				try {
+					const stream = ctx.event.subscribe({ signal: eventAbort.signal })
+					for await (const raw of stream) {
+						if (!running) return
+						const ev = raw as unknown as V2Event
+						if (!ev || typeof ev.type !== "string") continue
+						sawEvent = true
+						try {
+							handleEvent(ev)
+						} catch (e) {
+							dbg("handler error:", e instanceof Error ? e.message : String(e))
+						}
 					}
+				} catch (e) {
+					if (!running) return
+					log("error", `event stream ended: ${e instanceof Error ? e.message : String(e)}`)
 				}
-			} catch (e) {
-				if (running) log("error", `event stream ended: ${e instanceof Error ? e.message : String(e)}`)
+				// A clean stream close is also a disconnect. Resubscribe unless the
+				// plugin was disposed; back off so a failing host cannot spin us.
+				if (!running) return
+				if (sawEvent) backoffMs = 250
+				await new Promise((resolve) => setTimeout(resolve, backoffMs))
+				backoffMs = Math.min(backoffMs * 2, 5000)
 			}
 		}
 		void pump()
