@@ -64,6 +64,10 @@ GUARDS = [
         "arDebug(`instantResume SKIP compacting/selfAbort sid=${short(sid)} compacting=${w.compacting}`)",
     ),
     (
+        "if (isSyntheticInterrupt(newestUserText)) return",
+        "arDebug(`instantResume SKIP syntheticRecovery sid=${short(sid)}`)",
+    ),
+    (
         'if ((reason !== "user" && w.userCancelled) || w.lastGenuineUserAt >= interruptedAt) return',
         "arDebug(`instantResume SKIP takeover sid=${short(sid)} userCancelled=${w.userCancelled} lastGenuineUserAt=${w.lastGenuineUserAt} interruptedAt=${interruptedAt}`)",
     ),
@@ -103,7 +107,7 @@ EVENT_ANCHOR = 'if (!mine && (!w.userCancelled || reason === "user") && reason) 
 EVENT_LOG = (
     "arDebug(`interrupt EVENT sid=${short(sid)} reason=${JSON.stringify(reason)} "
     "mine=${mine} userCancelled=${w.userCancelled} recovering=${w.recovering} "
-    "willCall=${!mine && !w.userCancelled && !!reason}`)"
+    'willCall=${!mine && (!w.userCancelled || reason === "user" || reason === undefined)}`)'
 )
 
 

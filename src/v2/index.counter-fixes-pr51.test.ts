@@ -43,6 +43,8 @@ afterAll(async () => {
 afterEach(() => {
 	try {
 		;(globalThis as any).__opencodeAutoResumeV2Registry = undefined
+		// One-shot firedSet is process-global and keyed by the shared SID.
+		delete (globalThis as any).__auto_resume_instant_fired__
 	} catch {}
 })
 
@@ -213,8 +215,58 @@ describe("PR51: user stop cancels queued recovery", () => {
 		expect(armed).toBe(true)
 		push(h, "session.execution.interrupted", SID, { reason: "user" })
 		await wait(1500)
+		const logs = h.capture.lines.join("\n")
 		await teardown(h)
-		expect(h.injected.filter((i: any) => i.sid === SID)).toHaveLength(0)
+		// Local fork only: the one-shot continue on interruption deliberately
+		// overrides upstream's "a user stop is final" here, so this asserts the
+		// single one-shot instead of zero injections.
+		expect(logs).toContain("instant resume after interruption (user)")
+		expect(h.injected.filter((i: any) => i.sid === SID)).toHaveLength(1)
+	})
+
+	test("local one-shot still fires after a genuine user message the model answered", async () => {
+		// Echo Bluetooth session 2026-11-29 21:44Z: the model answered a new
+		// user message, then the turn went idle and the user interrupted.
+		// The one-shot must NOT be suppressed just because a reply exists.
+		delete (globalThis as any).__auto_resume_instant_fired__
+		const now = Date.now()
+		const history: Record<string, unknown[]> = {
+			[SID]: [
+				userMessage("re-review this", now - 60_000, "msg_u1"),
+				assistantText("working", now - 30_000),
+			],
+		}
+		const h = await setup(history)
+		push(h, "session.execution.started", SID)
+		await wait(10)
+		push(h, "session.execution.interrupted", SID, { reason: "user" })
+		await wait(600)
+		const logs = h.capture.lines.join("\n")
+		await teardown(h)
+		expect(logs).toContain("instant resume after interruption (user)")
+		expect(h.injected.some((i: any) => i.sid === SID)).toBe(true)
+	})
+
+	test("an interrupt with no reason (loop-recover) still gets the one-shot continue", async () => {
+		// loop-recover calls ctx.session.interrupt({sessionID}) with no reason.
+		// That is a plugin interrupt, not a user stop; the one-shot resumes it.
+		delete (globalThis as any).__auto_resume_instant_fired__
+		const now = Date.now()
+		const history: Record<string, unknown[]> = {
+			[SID]: [
+				userMessage("go", now - 60_000, "msg_u1"),
+				assistantText("working", now - 30_000),
+			],
+		}
+		const h = await setup(history)
+		push(h, "session.execution.started", SID)
+		await wait(10)
+		push(h, "session.execution.interrupted", SID, {}) // no reason
+		await wait(600)
+		const logs = h.capture.lines.join("\n")
+		await teardown(h)
+		expect(logs).toContain("instant resume after interruption (undefined)")
+		expect(h.injected.some((i: any) => i.sid === SID)).toBe(true)
 	})
 })
 

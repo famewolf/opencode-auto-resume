@@ -1,4 +1,4 @@
-import { describe, test, expect } from "bun:test"
+import { describe, test, expect, afterEach } from "bun:test"
 import plugin from "./index"
 import { capturePluginLogs } from "./test-utils"
 
@@ -33,6 +33,12 @@ const SID = "ses_deadstream"
  */
 
 let counter = 0
+
+// The one-shot firedSet is process-global and keyed by sid; every test in this
+// file reuses SID, so a fire in one test otherwise consumes it for later tests.
+afterEach(() => {
+	delete (globalThis as any).__auto_resume_instant_fired__
+})
 
 function makeEventStream() {
 	const queue: any[] = []
@@ -285,7 +291,9 @@ describe("v2: silent dead stream", () => {
 		expect(injected).toEqual([])
 	})
 
-	test("a user-cancelled session is never resumed", async () => {
+	test("a user-cancelled session gets the local one-shot continue", async () => {
+		// Local fork only: the one-shot on interruption intentionally overrides
+		// upstream's "never resumed" expectation here.
 		const stream = makeEventStream()
 		const capture = capturePluginLogs()
 		const injected: unknown[] = []
@@ -314,7 +322,8 @@ describe("v2: silent dead stream", () => {
 		await wait(600)
 		capture.stop()
 		;(cleanup as (() => void) | undefined)?.()
-		expect(injected).toEqual([])
+		expect(capture.lines.join("\n")).toContain("instant resume after interruption (user)")
+		expect(injected).toHaveLength(1)
 	})
 
 	test("the recovery budget is finite", async () => {
@@ -340,7 +349,8 @@ describe("v2: silent dead stream", () => {
 	})
 
 	test("CONTROL: a user-cancelled empty turn is never nudged", async () => {
-		// The user's stop is final, even when the turn delivered nothing.
+		// Local fork: the one-shot continue deliberately overrides the
+		// upstream "user stop is final" expectation for this CONTROL.
 		const stream = makeEventStream()
 		const capture = capturePluginLogs()
 		const injected: unknown[] = []
@@ -369,7 +379,8 @@ describe("v2: silent dead stream", () => {
 		await wait(600)
 		capture.stop()
 		;(cleanup as (() => void) | undefined)?.()
-		expect(injected).toEqual([])
+		expect(capture.lines.join("\n")).toContain("instant resume after interruption (user)")
+		expect(injected).toHaveLength(1)
 	})
 
 	test("the instant nudge fires once per episode, not once per idle", async () => {

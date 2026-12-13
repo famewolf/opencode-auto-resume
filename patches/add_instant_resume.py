@@ -37,7 +37,7 @@ FIRED_HELPER = [
 ]
 
 FUNC = r'''		async function instantResumeAfterNonUserInterrupt(sid: string, reason: string, interruptedAt: number): Promise<void> {
-			if (reason !== "shutdown" && reason !== "superseded" && reason !== "inactivity" && reason !== "user") return
+			if (reason !== "shutdown" && reason !== "superseded" && reason !== "inactivity" && reason !== "user" && reason !== undefined) return
 			const w = ensureWatch(sid)
 			// Refresh from history FIRST so a genuine new user message (new
 			// episode / model work since the last nudge) re-arms the one-shot
@@ -48,7 +48,7 @@ FUNC = r'''		async function instantResumeAfterNonUserInterrupt(sid: string, reas
 			noteInboundUserMessage(sid, w, messages)
 			const sharedFired = firedSet()
 			if (w.instantInterruptResumeFired || sharedFired.has(sid)) return
-			if ((reason !== "user" && w.userCancelled) || w.gaveUp || w.permissionPending || w.failureLoopLatched) return
+			if ((reason !== "user" && reason !== undefined && w.userCancelled) || w.gaveUp || w.permissionPending || w.failureLoopLatched) return
 			if (w.completionSignaled || w.completionHard) return
 			if (w.recovering) return
 			{
@@ -59,8 +59,21 @@ FUNC = r'''		async function instantResumeAfterNonUserInterrupt(sid: string, reas
 				}
 			}
 			if (w.compacting || selfAbortActive(w)) return
-			if ((reason !== "user" && w.userCancelled) || w.lastGenuineUserAt >= interruptedAt) return
-			if (reason === "user") {
+			// Only opencode's OWN interruption-recovery message means the turn
+			// already resumed. A genuine user message followed by a normal
+			// answer must NOT suppress the one-shot (Echo Bluetooth session,
+			// 2026-11-29 21:44Z): the next stop still needs a continue.
+			let newestUserText: string | undefined
+			for (let i = messages.length - 1; i >= 0; i--) {
+				const m = messages[i] as { role?: unknown; type?: unknown } | null | undefined
+				if (m && typeof m === "object" && msgRole(m) === "user") {
+					newestUserText = messageTextOf(m)
+					break
+				}
+			}
+			if (isSyntheticInterrupt(newestUserText)) return
+			if ((reason !== "user" && reason !== undefined && w.userCancelled) || w.lastGenuineUserAt >= interruptedAt) return
+			if (reason === "user" || reason === undefined) {
 				w.userCancelled = false
 				w.userCancelledAt = 0
 				markIdle(sid)
@@ -83,7 +96,7 @@ FUNC = r'''		async function instantResumeAfterNonUserInterrupt(sid: string, reas
 			log("info", `${short(sid)} instant resume after interruption (${reason}) — one-shot before stall timeout`)
 			const ok = await injectOnce(sid, opts.continuePrompt ?? SAFE_EMPTY_IDLE_PROMPT, "interruption — instant resume")
 			if (ok) {
-				if (reason === "user") {
+				if (reason === "user" || reason === undefined) {
 					w.userCancelled = false
 					w.userCancelledAt = 0
 				}
@@ -176,7 +189,7 @@ def main():
         "\t\t\t\t\t// A non-user interruption (shutdown/superseded/inactivity) must",
         "\t\t\t\t\t// not leave the session sitting idle for the whole stall timeout.",
         "\t\t\t\t\t// Fire one immediate, fully-guarded continue before that wait.",
-        "\t\t\t\t\tif (!mine && (!w.userCancelled || reason === \"user\") && reason) {",
+        "\t\t\t\t\tif (!mine && (!w.userCancelled || reason === \"user\" || reason === undefined)) {",
         "\t\t\t\t\t\tvoid instantResumeAfterNonUserInterrupt(sid, reason, Date.now())",
         "\t\t\t\t\t}",
     ]))

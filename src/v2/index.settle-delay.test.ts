@@ -261,14 +261,16 @@ describe("v2: the settle delay defers the patterns, not the structural checks", 
 		await teardown(h)
 	})
 
-	test("a cancelled session is not nudged after the delay", async () => {
-		// The user interrupting mid-wait is the loudest possible "stop".
+	test("an interrupt during the settle delay still gets the local one-shot", async () => {
+		// Local fork: any interruption, including a reason-less plugin
+		// interrupt, is followed by one continue so the session keeps going.
 		const h = await setup({ text: READY_TEXT, toolTextCheckDelayMs: 300 })
 		await goIdle(h)
 		await wait(30)
 		h.streamRef.push(ev("session.execution.interrupted"))
 		await wait(800)
-		expect(h.injected).toHaveLength(0)
+		expect(h.capture.lines.join("\n")).toContain("instant resume after interruption (undefined)")
+		expect(h.injected).toHaveLength(1)
 		await teardown(h)
 	})
 

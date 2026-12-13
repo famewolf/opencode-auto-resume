@@ -103,6 +103,9 @@ export const READY_TO_CONTINUE_PATTERNS = [
 ]
 
 export const OWN_PROMPT_SHAPES: RegExp[] = [
+	// LOCAL-ONLY (never upstream): policy-gate correction texts from this box's policy-gate plugin.
+	/^BLOCKED by policy-gate:/,
+	/^COMPLETION BLOCKED - bare TASK COMPLETE/,
 	/^continue\s*\u2014\s*stalled\s*\(/,
 	/^continue\s*\nOnly continue work already in progress\./,
 	/^continue\s*\nIf work was already in progress/,

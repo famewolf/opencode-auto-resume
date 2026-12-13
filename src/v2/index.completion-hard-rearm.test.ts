@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, describe, expect, test } from "bun:test"
+import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test"
 import { chmod, mkdtemp, rm } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -36,6 +36,11 @@ afterAll(async () => {
 	if (prevConfig === undefined) delete process.env.OPENCODE_CONFIG_DIR
 	else process.env.OPENCODE_CONFIG_DIR = prevConfig
 	if (tempHome) await rm(tempHome, { recursive: true, force: true })
+})
+
+// One-shot firedSet is process-global and keyed by the shared SID.
+afterEach(() => {
+	delete (globalThis as any).__auto_resume_instant_fired__
 })
 
 function makeEventStream() {
@@ -200,7 +205,7 @@ describe("completionHard re-armed by a genuine user message", () => {
 		await teardown(h)
 	})
 
-	test("a user interrupt still stands down after the latch is re-opened", async () => {
+	test("a user interrupt gets the local one-shot after the latch is re-opened", async () => {
 		const h = await setup()
 		await h.call()
 		h.history[SID] = [
@@ -211,7 +216,9 @@ describe("completionHard re-armed by a genuine user message", () => {
 		await wait(80)
 		h.push("session.execution.interrupted", { reason: "user" })
 		await wait(400)
-		expect(nudges(h)).toBe(0)
+		// Local fork only: the re-opened latch permits the one-shot continue.
+		expect(h.logs()).toContain("instant resume after interruption (user)")
+		expect(nudges(h)).toBe(1)
 		await teardown(h)
 	})
 });
