@@ -103,9 +103,6 @@ export const READY_TO_CONTINUE_PATTERNS = [
 ]
 
 export const OWN_PROMPT_SHAPES: RegExp[] = [
-	// LOCAL-ONLY (never upstream): policy-gate correction texts from this box's policy-gate plugin.
-	/^BLOCKED by policy-gate:/,
-	/^COMPLETION BLOCKED - bare TASK COMPLETE/,
 	/^continue\s*\u2014\s*stalled\s*\(/,
 	/^continue\s*\nOnly continue work already in progress\./,
 	/^continue\s*\nIf work was already in progress/,
@@ -121,6 +118,11 @@ export const OWN_PROMPT_SHAPES: RegExp[] = [
 	/^You are NOT done\. You called task_complete but you still have open todos\./,
 	/^I need you to verify more carefully that you have actually completed/,
 	/^Your last response claimed the task is complete but contained no work description/,
+	// LOCAL-ONLY (never upstream): policy-gate correction texts from this box's
+	// policy-gate plugin. Kept LAST so upstream's positional shape contract
+	// (index.own-prompt-shapes-contract.test.ts) still indexes correctly.
+	/^BLOCKED by policy-gate:/,
+	/^COMPLETION BLOCKED - bare TASK COMPLETE/,
 ]
 
 export const DONE_CLAIM_PATTERNS = [
