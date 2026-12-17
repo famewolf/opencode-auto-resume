@@ -112,6 +112,7 @@ import {
 	containsActionIntent,
 	containsWorkDescription,
 	buildOpenTodosReminder,
+	pluginOptionsFromConfig,
 	TASK_COMPLETE_BLOCK_PREFIX,
 	Todo,
 } from "../recovery/shared"
@@ -362,6 +363,8 @@ interface SessionWatch {
 	/** Open-todos reminders (the celebration false positive). Persists across turns —
 	 * an open list does not become finished by the model saying it is. */
 	todoNudgeAttempts: number
+	/** Idle open-todos reminders (text-agnostic idle trigger). Must NOT be reset in markBusy: the open list is the same stale information each turn, and markBusy runs on the busy transition the nudge itself caused — resetting there loops forever. Re-arms only on a genuine inbound user message. */
+	idleTodoNudgeAttempts: number
 	intentNudgeAttempts: number
 	/** Set when the model's own completion signal was seen (a trailing 🎉).
 	 * Latches so a finished session stops being nudged. */
@@ -1107,7 +1110,7 @@ const UNKNOWN_TOOL_LIST_LIMIT = 20
 
 /** v1's wording, kept verbatim — the model has already seen this description. */
 const TASK_COMPLETE_DESCRIPTION =
-	"Signal that all work is complete and stop automatic continuation prompts. Call this ONLY after finishing everything requested. Call exactly once per completed round of work — repeat calls with no new user message in between are rejected."
+	"Signal that the entire task list is finished — every todo completed, not just one task — and stop automatic continuation prompts. Call exactly once per completed round of work; repeat calls with no new user message in between are rejected. Calling it with open todos is rejected and shows the remaining list."
 
 // ---------------------------------------------------------------------------
 // Pattern lists (ported verbatim from upstream where pure)
@@ -1416,7 +1419,7 @@ function serverHeaders(): Record<string, string> {
  * closed. Dropping it would shrink the list, and a shrunken list is the
  * dangerous direction - it makes real open work look finished.
  */
-function normalizeTodoList(input: unknown): Todo[] | undefined {
+export function normalizeTodoList(input: unknown): Todo[] | undefined {
 	if (input === null || typeof input !== "object") return undefined
 	const todos = (input as { todos?: unknown }).todos
 	if (!Array.isArray(todos)) return undefined
@@ -1815,7 +1818,56 @@ export default define({
 	id: "auto-resume.v2",
 
 	setup: async (ctx: AutoResumePluginInput) => {
-		const opts = (ctx.options ?? {}) as AutoResumeOptions
+		let opts = (ctx.options ?? {}) as AutoResumeOptions
+		// Fallback when ctx.options is empty: read ~/.config/opencode/opencode.json
+		// or .jsonc and fill opts if no keys found. This is an optional backup,
+		// not an error path: unreadable config files are silently skipped.
+		if (process.env.NODE_ENV !== "test" && Object.keys(opts).length === 0) {
+			try {
+				const home = homedir()
+				const configPath = join(home, ".config", "opencode", "opencode.json")
+				const configPathJsonc = join(home, ".config", "opencode", "opencode.jsonc")
+				let raw: unknown
+				// Try .json first, then .jsonc
+				if (existsSync(configPath)) {
+					const content = readFileSync(configPath, "utf8")
+					// Strip comments for .jsonc
+					const stripped = content.replace(/\/\/.*/gm, "").replace(/\/\*[\s\S]*?\*\//g, "")
+					try {
+						raw = JSON.parse(stripped)
+					} catch {
+						// malformed .jsonc, fall through to .jsonc
+					}
+				} else if (existsSync(configPathJsonc)) {
+					const content = readFileSync(configPathJsonc, "utf8")
+					const stripped = content.replace(/\/\/.*/gm, "").replace(/\/\*[\s\S]*?\*\//g, "")
+					try {
+						raw = JSON.parse(stripped)
+					} catch {
+						raw = undefined
+					}
+				}
+				// If we found raw config, call pluginOptionsFromConfig to extract
+				// options for this plugin and wire them as ctx.options
+				if (raw !== undefined) {
+					const pluginId = "opencode-auto-resume"
+					// The config key is the npm package name, not the manifest id.
+					const extracted = pluginOptionsFromConfig(raw, pluginId)
+					if (Object.keys(extracted).length > 0) {
+						log("info",
+							`[auto-resume] loaded options from ${existsSync(configPath) ? "~/.config/opencode/opencode.json" : "~/.config/opencode/opencode.jsonc"}`,
+						)
+						// opts is what the rest of setup reads, so it must be re-bound,
+						// not just ctx.options; extracted is Record<string, unknown>,
+						// which ctx.options accepts without a cast.
+						opts = extracted as AutoResumeOptions
+						ctx.options = extracted
+					}
+				}
+			} catch {
+				// Silent skip: unreadable config is an optional fallback, not an error
+			}
+		}
 		// Supersede any instance the loader left running — found through the
 		// process-wide registry, so it also catches instances belonging to OTHER
 		// evaluations of this bundle. Wrapped: a throwing predecessor must not
@@ -2171,6 +2223,7 @@ export default define({
 					doneClaimAttempts: 0,
 					doneClaimOpenTodosAttempts: 0,
 					todoNudgeAttempts: 0,
+					idleTodoNudgeAttempts: 0,
 					intentNudgeAttempts: 0,
 					completionSignaled: false,
 					completionSignaledAt: 0,
@@ -2930,15 +2983,27 @@ export default define({
 				arSkip(sid, w, "inject", "duplicate-log")
 				return false
 			}
+			// Zero the progress counters BEFORE the send, not after. The send
+			// awaits yield to the event loop, and a tool success the pump counts
+			// during that window is work that happened AFTER this prod started —
+			// zeroing after the send erased it, so the next stall judgment saw no
+			// progress and the ladder climbed to the lifetime cap on a session
+			// that had produced work. On a failed send nothing was prodded, so
+			// the credit is restored untouched.
+			const preSendCompleted = w.completedSinceProd
+			const preSendSucceeded = w.succeededSinceProd
+			w.completedSinceProd = 0
+			w.succeededSinceProd = 0
 			const sent = await notifyAndPrompt(sid, text, notification, true, forceSynthetic)
 			arDebug(`inject sid=${short(sid)} wid=${w.watchId} ok=${sent} kind=${notification}`)
 			if (sent) {
 				w.lastProdText = text
-				w.completedSinceProd = 0
-				w.succeededSinceProd = 0
 				w.prodAssistantSnapshot = w.lastAssistantText
 				w.ownPromptTexts.push(text)
 				if (w.ownPromptTexts.length > 10) w.ownPromptTexts.shift()
+			} else {
+				w.completedSinceProd = preSendCompleted
+				w.succeededSinceProd = preSendSucceeded
 			}
 			return sent
 		}
@@ -3806,32 +3871,73 @@ export default define({
 		 * any failure - every caller treats "no list" as "cannot conclude", never as
 		 * "nothing is open".
 		 */
+		/**
+		 * Item filter shared by every cache source: drop malformed entries
+		 * rather than trusting the shape of a stored record.
+		 */
+		function toTodoItems(items: unknown[]): Todo[] {
+			return items.filter(
+				(t): t is Todo =>
+					!!t && typeof t === "object" && typeof (t as Todo).content === "string" &&
+					typeof (t as Todo).status === "string",
+			)
+		}
+		/**
+		 * Persist the authoritative list under the plugin's own storage
+		 * namespace. This record is what makes the todo read
+		 * transport-independent: in service mode neither the client nor any
+		 * HTTP candidate exists, so a self-written record is the only source
+		 * that survives a plugin reload — see readTodos.
+		 */
+		function writeThroughTodos(sid: string, todos: Todo[]): void {
+			if (!ctx.storage?.set) return
+			ctx.storage
+				.set(`todos/${sid}`, { todos, updatedAt: Date.now() })
+				.catch((e: unknown) => dbg(`${short(sid)} todo cache write failed:`, e instanceof Error ? e.message : String(e)))
+		}
+		/**
+		 * Drop the persisted record after a rewind (revert) or session
+		 * deletion: the cached list may describe work that no longer exists.
+		 * The next todowrite capture rewrites it.
+		 */
+		function clearStoredTodos(sid: string): void {
+			if (!ctx.storage?.remove) return
+			ctx.storage.remove(`todos/${sid}`).catch(() => {})
+		}
 		async function readTodos(sid: string): Promise<Todo[]> {
 			const w = ensureWatch(sid)
 			const now = Date.now()
 			if (w.todosFetchedAt && now - w.todosFetchedAt < TODO_CACHE_TTL_MS) return w.todos
+			// 1. The self-written cache: a present record is authoritative (an
+			// empty list means the model cleared the board), and it is the only
+			// source that works in service mode, where neither the client nor
+			// any HTTP candidate exists. An absent record means this plugin
+			// never captured for the session — only then pay for the transport
+			// reads below.
+			if (ctx.storage) {
+				try {
+					const raw = await ctx.storage.get(`todos/${sid}`)
+					const record = raw as { todos?: unknown } | null | undefined
+					if (record && Array.isArray(record.todos)) {
+						w.todos = toTodoItems(record.todos)
+						w.todosFetchedAt = now
+						return w.todos
+					}
+				} catch (e) {
+					dbg(`${short(sid)} todo read failed:`, e instanceof Error ? e.message : String(e))
+				}
+			}
+			// 2. Transport reads as a secondary source. A hit is also written
+			// through, so one successful log read keeps serving even after the
+			// transport degrades.
 			const fromMessages = await todosFromMessageSources(sid)
 			if (fromMessages) {
-			w.todos = fromMessages
-			w.todosFetchedAt = now
-			return w.todos
+				w.todos = fromMessages
+				w.todosFetchedAt = now
+				writeThroughTodos(sid, fromMessages)
+				return fromMessages
 			}
-			if (!ctx.storage) return w.todos
-			try {
-			const raw = await ctx.storage.get(`todos/${sid}`)
-			const record = raw as { todos?: unknown; updatedAt?: unknown } | null | undefined
-			const list = Array.isArray(record?.todos) ? record.todos : []
-			w.todos = list.filter(
-			(t): t is Todo =>
-			!!t && typeof t === "object" && typeof (t as Todo).content === "string" &&
-			typeof (t as Todo).status === "string",
-			)
-			w.todosFetchedAt = now
 			return w.todos
-			} catch (e) {
-			dbg(`${short(sid)} todo read failed:`, e instanceof Error ? e.message : String(e))
-			return w.todos
-			}
 		}
 		/**
 		 * Try every plausible source of a session's messages, in order, returning the
@@ -3903,11 +4009,12 @@ export default define({
 				// during the delay has its own idle, and its own armed pass. Judging
 				// this one now would read the live buffer, which markBusy has already
 				// emptied for the new turn.
-				if (w.status !== "idle") {
+				if (w.status !== "idle" && w.status !== "unknown") {
 					dbg(`${short(sid)} pattern pass skipped — session is ${w.status}, not idle`)
 					arSkip(sid, w, "pattern-pass", `status=${w.status}`)
 					return
 				}
+				// unknown sessions arrive from the post-discovery driver (reload-parked sessions)
 				if (w.userCancelled) return
 				void inspectOnIdle(sid, "pattern")
 			}, toolTextCheckDelayMs)
@@ -3918,7 +4025,7 @@ export default define({
 			sid: string,
 			kind: string,
 			prompt: string,
-			budgetKey: "toolTextAttempts" | "doneClaimAttempts" | "doneClaimOpenTodosAttempts" | "todoNudgeAttempts" | "intentNudgeAttempts" | "stuckToolAttempts",
+			budgetKey: "toolTextAttempts" | "doneClaimAttempts" | "doneClaimOpenTodosAttempts" | "todoNudgeAttempts" | "idleTodoNudgeAttempts" | "intentNudgeAttempts" | "stuckToolAttempts",
 		): Promise<boolean> {
 			const w = ensureWatch(sid)
 			if (w.recovering || w.userCancelled || w.permissionPending) return false
@@ -4773,6 +4880,9 @@ export default define({
 			}
 			w.doneClaimAttempts = 0
 			w.doneClaimOpenTodosAttempts = 0
+			// The idle-open-todos budget rides the same re-arm point: a genuine new
+			// user message is a new episode, so the reminder may name the list again.
+			w.idleTodoNudgeAttempts = 0
 			// A genuine new user message hands the session back: clear a
 			// user-interrupt stand-down (ses_eeb02d4b, 2026-10-07 — the latch
 			// otherwise holds until session cleanup and even an explicit
@@ -4862,6 +4972,8 @@ export default define({
 				const firedAt = firedSet().get(sid)
 				if (firedAt === undefined || (typeof latest.at === "number" && latest.at > firedAt)) firedSet().delete(sid)
 			w.providerRetryAt = 0
+			// Allow a fresh idle quota scan on the next idle of this new episode.
+			w.lastQuotaScannedKey = undefined
 			// A genuine user message also closes any refire episode: the next
 			// stall starts back at the base fuse.
 			w.episodeRefires = 0
@@ -5698,7 +5810,26 @@ export default define({
 					}
 				}
 			}
-
+			// --- idle open-todos reminder -----------------------------------------
+			// Text-agnostic floor of the pattern pass: a session that simply sits
+			// idle with open todos and nothing in flight gets reminded even when
+			// no text detector matched. v1 has a periodic nudge for this; v2 reaches
+			// the same place from every armed pass, including the post-discovery one
+			// that covers reload-parked (unknown) sessions.
+			{
+				const open = getOpenTodos(await readTodos(sid))
+				if (open.length > 0) {
+					if (await isSubAgentSession(sid)) {
+						dbg(`${short(sid)} idle-open-todos nudge suppressed: subagent session`)
+						return
+					}
+					if (w.pendingTools > 0 || w.inflightTools.size > 0) {
+						dbg(`${short(sid)} idle-open-todos nudge suppressed: ${w.pendingTools + w.inflightTools.size} tool call(s) in flight`)
+						return
+					}
+					await targetedRecovery(sid, "idle-open-todos", buildOpenTodosReminder(open), "idleTodoNudgeAttempts")
+				}
+			}
 			// A full context window is a separate failure mode from a stalled one: the
 			// session keeps working happily until it chokes. Judged last, because it is
 			// the only check here that acts on the session rather than the text, and a
@@ -7409,6 +7540,7 @@ export default define({
 					arDebug(`counter WATCH-DROP sid=${short(sid)} kind=session-deleted retries=${sessions.get(sid)?.workRetries ?? 0} mod=${MODULE_INSTANCE}`)
 					forgetShells(sid)
 					sessions.delete(sid)
+					clearStoredTodos(sid)
 					return
 				}
 				// --- reverts ---
@@ -7439,6 +7571,7 @@ export default define({
 					arDebug(`counter WATCH-DROP sid=${short(sid)} kind=revert retries=${sessions.get(sid)?.workRetries ?? 0} mod=${MODULE_INSTANCE}`)
 					forgetShells(sid)
 					sessions.delete(sid)
+					clearStoredTodos(sid)
 					return
 				}
 
@@ -7626,6 +7759,9 @@ export default define({
 					w.pendingTools = Math.max(0, w.pendingTools - 1)
 					{
 						const callId = typeof ev.data?.id === "string" ? ev.data.id : undefined
+						// Success events carry only the call id; the tool name lives in
+						// the inflight map, so capture it BEFORE the delete below.
+						const toolName = callId !== undefined ? w.inflightTools.get(callId)?.name : undefined
 						if (callId !== undefined) w.inflightTools.delete(callId)
 						else {
 							// No call id on the result: drop the oldest entry. Results
@@ -7633,6 +7769,23 @@ export default define({
 							// deferral, and entries die with the watch regardless.
 							const oldest = w.inflightTools.keys().next().value
 							if (typeof oldest === "string") w.inflightTools.delete(oldest)
+						}
+						// --- Todo-cache write: a completed todowrite carries the full
+						// updated list in metadata.todos. Any array — including an
+						// empty one, i.e. the model cleared the board — is
+						// authoritative and written through to storage, the only
+						// restart-surviving source in service mode. Stays inside
+						// this block: toolName is captured above, before the
+						// inflight delete.
+						if (toolName === "todowrite" && typeof ev.data?.metadata === "object" && ev.data.metadata !== null) {
+							const todos = (ev.data.metadata as { todos?: unknown }).todos
+							if (Array.isArray(todos)) {
+								const list = normalizeTodoList({ todos }) ?? []
+								w.todos = list
+								w.todosFetchedAt = Date.now()
+								writeThroughTodos(sid, list)
+								dbg(`${short(sid)} todo cache captured from todowrite event (${list.length})`)
+							}
 						}
 					}
 					w.completedSinceProd++
@@ -7762,6 +7915,20 @@ export default define({
 		// Stable v2 recommends passing an AbortSignal so the stream is torn down
 		// promptly on plugin unload instead of staying suspended in `for await`.
 		let running = true
+		// Post-discovery pass, once per boot: discovery seeds listed sessions as
+		// unknown, and session.active adopts only busy ones — so a session parked
+		// idle by a reload (host restarted while the session sat idle) stays
+		// unknown and nothing ever arms a pass for it. One structural inspection
+		// per still-unknown session closes that hole. Placed after `running` is
+		// declared so the guard cannot hit a TDZ error.
+		const postDiscoveryPass = setTimeout(() => {
+			if (!running) return
+			for (const [sid, w] of sessions) {
+				if (w.status !== "unknown") continue
+				dbg(`${short(sid)} post-discovery structural pass`)
+				void inspectOnIdle(sid, "structural").catch(() => {})
+			}
+		}, discoveryDelayMs + toolTextCheckDelayMs)
 		const eventAbort = new AbortController()
 		const pump = async () => {
 			let backoffMs = 250
@@ -7882,6 +8049,7 @@ export default define({
 			clearInterval(watchdog)
 			clearInterval(discoveryTimer)
 			clearTimeout(initialDiscovery)
+			clearTimeout(postDiscoveryPass)
 			// A pending pattern pass outlives the plugin otherwise, and would judge a
 			// session against a history this build is no longer watching.
 			for (const w of sessions.values()) {
