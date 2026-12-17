@@ -40,7 +40,7 @@ HELPER = [
 # (anchor line, log line)
 GUARDS = [
     (
-        'if (reason !== "shutdown" && reason !== "superseded" && reason !== "inactivity" && reason !== "user") return',
+        'if (reason !== "shutdown" && reason !== "superseded" && reason !== "inactivity" && reason !== "user" && reason !== undefined) return',
         'arDebug(`instantResume SKIP reason=${JSON.stringify(reason)} not in allowlist`)',
     ),
     (
@@ -48,7 +48,7 @@ GUARDS = [
         "arDebug(`instantResume SKIP one-shot already fired sid=${short(sid)}`)",
     ),
     (
-        'if ((reason !== "user" && w.userCancelled) || w.gaveUp || w.permissionPending || w.failureLoopLatched) return',
+        'if ((reason !== "user" && reason !== undefined && w.userCancelled) || w.gaveUp || w.permissionPending || w.failureLoopLatched) return',
         "arDebug(`instantResume SKIP latch sid=${short(sid)} userCancelled=${w.userCancelled} gaveUp=${w.gaveUp} permissionPending=${w.permissionPending} failureLoopLatched=${w.failureLoopLatched}`)",
     ),
     (
@@ -68,7 +68,7 @@ GUARDS = [
         "arDebug(`instantResume SKIP syntheticRecovery sid=${short(sid)}`)",
     ),
     (
-        'if ((reason !== "user" && w.userCancelled) || w.lastGenuineUserAt >= interruptedAt) return',
+        'if ((reason !== "user" && reason !== undefined && w.userCancelled) || w.lastGenuineUserAt >= interruptedAt) return',
         "arDebug(`instantResume SKIP takeover sid=${short(sid)} userCancelled=${w.userCancelled} lastGenuineUserAt=${w.lastGenuineUserAt} interruptedAt=${interruptedAt}`)",
     ),
     (
@@ -103,7 +103,7 @@ INJECT_ANCHOR = (
     '"interruption — instant resume")'
 )
 INJECT_LOG = "arDebug(`instantResume inject sid=${short(sid)} ok=${ok}`)"
-EVENT_ANCHOR = 'if (!mine && (!w.userCancelled || reason === "user") && reason) {'
+EVENT_ANCHOR = 'if (!mine && (!w.userCancelled || reason === "user" || reason === undefined)) {'
 EVENT_LOG = (
     "arDebug(`interrupt EVENT sid=${short(sid)} reason=${JSON.stringify(reason)} "
     "mine=${mine} userCancelled=${w.userCancelled} recovering=${w.recovering} "
