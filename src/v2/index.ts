@@ -6448,8 +6448,26 @@ export default define({
 					// its own clearing path. Skipped otherwise.
 					if (w.status === "busy" && w.userCancelled) {
 						noteInboundUserMessage(sid, w, await loadMessages(sid))
-						if (w.userCancelled) continue
-					} else if (w.status === "idle" && !w.userCancelled) {
+					}
+					// Dead-cancel re-arm (2026-12-18): a user interrupt that landed on an
+					// already-silent session (zero TPS beyond the ceiling before the
+					// interrupt) stopped a corpse, not healthy work. If no genuine user
+					// message followed within the grace minute, clear the latch so the
+					// normal stall paths recover instead of sitting idle forever.
+					// Healthy stops never match: their cancel-time silence is ~0.
+					if (
+						w.userCancelled &&
+						w.userCancelledAt > 0 &&
+						w.userCancelledAt - w.lastActivityAt > SILENCE_CEILING_MS &&
+						now - w.userCancelledAt > 60_000 &&
+						w.lastGenuineUserAt < w.userCancelledAt
+					) {
+						log("info", `${short(sid)} user interrupt landed on dead session (silent ${Math.ceil((w.userCancelledAt - w.lastActivityAt) / 1000)}s before interrupt) — re-arming recovery after grace`)
+						w.userCancelled = false
+						w.userCancelledAt = 0
+					}
+					if (w.status === "busy" && w.userCancelled) continue
+					if (w.status === "idle" && !w.userCancelled) {
 						// Already-parked sessions emit no further events, so the
 						// event-driven idle pass never revisits them. Sweep here,
 						// throttled to ~one history read per stall window: a
