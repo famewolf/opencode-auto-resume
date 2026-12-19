@@ -1318,7 +1318,7 @@ function turnEndsWithCompletionClaim(text: string): boolean {
  * means the turn was cut mid-work: ask for the next step instead.
  */
 function isCompressionNotice(text: string): boolean {
-	return /\[ACP\]\s*Compressed\b/.test(text)
+	return /\[ACP\]\s*(Compressed|Compression no-op)\b/.test(text)
 }
 
 
@@ -5637,6 +5637,23 @@ export default define({
 				return
 			}
 
+			// The tail is the ACP compression notice, not a model answer: the
+			// turn was folded mid-work and ended right after the block. Every
+			// heuristic below would read harness noise and stay silent, which is
+			// how ses_d9760afa sat idle until the user typed. Treat it as
+			// unfinished work and ask for the next step (budgeted, guarded).
+			// Checked BEFORE the user stand-down: the user's last prompt was
+			// already answered (the compress ran on it), so "recently active"
+			// must not defer this — the deferred recheck fires while the next
+			// step is busy and is dropped, leaving the session silent
+			// (ses_d7165ca9, 2026-12-19: user prompt 3m49s old at compress
+			// idle, two large compresses, no nudge). Only a user message
+			// trailing the notice blocks it (they already replied).
+			if (isCompressionNotice(text) && msgRole(messages[messages.length - 1]) !== "user") {
+				await targetedRecovery(sid, "compression-tail", opts.continuePrompt ?? SAFE_CONTINUE_PROMPT, "intentNudgeAttempts")
+				return
+			}
+
 			if (await shouldStandDownForUser(sid, messages, activeUserWindowMs)) {
 				// Latch FIRST, then stand down. A turn that completed inside the
 				// activity window must still record its completion: latching is
@@ -5689,16 +5706,6 @@ export default define({
 						void inspectOnIdle(sid, "pattern")
 					}, waitMs)
 				}
-				return
-			}
-
-			// The tail is the ACP compression notice, not a model answer: the
-			// turn was folded mid-work and ended right after the block. Every
-			// heuristic below would read harness noise and stay silent, which is
-			// how ses_d9760afa sat idle until the user typed. Treat it as
-			// unfinished work and ask for the next step (budgeted, guarded).
-			if (isCompressionNotice(text)) {
-				await targetedRecovery(sid, "compression-tail", opts.continuePrompt ?? SAFE_CONTINUE_PROMPT, "intentNudgeAttempts")
 				return
 			}
 

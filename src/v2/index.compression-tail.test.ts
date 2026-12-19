@@ -130,11 +130,39 @@ describe("v2: turn ends on an ACP compression notice", () => {
 		expect(injected[0].kind).toBe("synthetic")
 	})
 
-	test("GUARD: compression notice while the user is recently active -> still stands down", async () => {
+	// ses_d7165ca9 (2026-12-19): user prompt 3m49s old when the compress
+	// idle landed — inside the 5-minute activity window, so the stand-down
+	// (checked first) swallowed the notice and the deferred recheck fired
+	// while the next step was busy and was dropped. The prompt was already
+	// answered (the compress ran on it); recent != pending.
+	test("FIX2: compression notice with a recently-active (already answered) user -> nudge", async () => {
 		const injected = await replay({
 			messages: [
 				{ ...oldUserTurn(), time: { created: Date.now() - 60_000 } },
 				assistantTurn(COMPRESSION_TEXT),
+			],
+			events: turnEvents(COMPRESSION_TEXT),
+		})
+		expect(injected.length).toBeGreaterThan(0)
+		expect(injected[0].kind).toBe("synthetic")
+	})
+
+	test("FIX3: compression no-op notice -> nudge", async () => {
+		const NOOP_TEXT =
+			"📦 [ACP] Compression no-op: nothing was folded and nothing failed — Range m00001..m00035 folded nothing. Continue your current task."
+		const injected = await replay({
+			messages: [oldUserTurn(), assistantTurn(NOOP_TEXT)],
+			events: turnEvents(NOOP_TEXT),
+		})
+		expect(injected.length).toBeGreaterThan(0)
+		expect(injected[0].kind).toBe("synthetic")
+	})
+
+	test("GUARD: compression notice with a trailing user message -> silent (user already replied)", async () => {
+		const injected = await replay({
+			messages: [
+				assistantTurn(COMPRESSION_TEXT),
+				{ ...oldUserTurn(), id: "msg_u1", time: { created: Date.now() - 5_000 } },
 			],
 			events: turnEvents(COMPRESSION_TEXT),
 		})
