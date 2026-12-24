@@ -476,13 +476,6 @@ interface SessionWatch {
 	lastUserMessageID?: string
 	/** Timestamp fallback for the same check, for messages carrying no id. */
 	lastUserMessageSeenAt: number
-	/** `at` of the durable counter record last restored into this watch (0 = none).
-	 * A history scan finding only a message older than this record must not
-	 * re-reset the counters: the record was written after that message, so it
-	 * already reflects post-message state (I2, ses_d60ac27a1, 2026-12-23:
-	 * restore set workRetries=1, then a fresh watch re-reset on the same
-	 * 04:59 message and the next claim read #1 again). */
-	restoredRecordAt: number
 	/** Tokens currently in the context window, from `session.usage.updated`. */
 	lastTokenTotal: number
 	/** Saturation intervention is one-shot per turn, like v1's `contextWrapupAttempts`. */
@@ -2186,7 +2179,6 @@ export default define({
 				w.lifetimeContinues ??= 0
 				w.inflightTools ??= new Map()
 				w.lastStuckToolCheck ??= 0
-				w.restoredRecordAt ??= 0
 				return w
 			}
 			if (!w) {
@@ -2270,7 +2262,6 @@ export default define({
 					unknownToolSuggestionSent: false,
 					checkedToolPartIDs: new Set(),
 					lastUserMessageSeenAt: 0,
-					restoredRecordAt: 0,
 					lastSilentReasoningCheck: 0,
 					lastStuckToolCheck: 0,
 					lastTokenTotal: 0,
@@ -4876,18 +4867,6 @@ export default define({
 			if (!isNew) return undefined
 			w.lastUserMessageID = latest.id
 			if (typeof latest.at === "number") w.lastUserMessageSeenAt = latest.at
-			// A message older than the restored durable record was already
-			// reflected when that record was written; re-resetting here wipes
-			// the restored ordinal (see restoredRecordAt). Mark it seen above
-			// and stop: no budget resets, no reset return.
-			if (
-				w.restoredRecordAt > 0 &&
-				typeof latest.at === "number" &&
-				latest.at <= w.restoredRecordAt
-			) {
-				dbg(`${short(sid)} message predates restored counter record — keeping restored counters`)
-				return undefined
-			}
 			// Our own injections travel the visible channel as real user messages.
 			// They start a new turn but carry no new instructions: re-arming on
 			// them clears the budgets just spent and the same errors refire on
@@ -7325,6 +7304,10 @@ export default define({
 						resumeAttempts: w.resumeAttempts ?? 0,
 						lifetimeContinues: w.lifetimeContinues ?? 0,
 						episodeRefires: w.episodeRefires ?? 0,
+						// The message the counters were last reset against: restored
+						// so a fresh watch does not re-reset on the same message
+						// the record already post-dates (I2, ses_d60ac27a1).
+						lastUserMessageId: w.lastUserMessageID,
 						at: Date.now()
 					})
 				} catch (e) {
@@ -8059,7 +8042,7 @@ export default define({
 						continue
 					}
 					if (!rec || typeof rec !== "object") continue
-					const recObj = rec as { v?: unknown; at?: unknown; workRetries?: unknown; resumeAttempts?: unknown; lifetimeContinues?: unknown; episodeRefires?: unknown }
+					const recObj = rec as { v?: unknown; at?: unknown; workRetries?: unknown; resumeAttempts?: unknown; lifetimeContinues?: unknown; episodeRefires?: unknown; lastUserMessageId?: unknown }
 					if (typeof recObj.v !== "number") continue
 					// Only restore if recent (within 24h)
 					if (typeof recObj.at !== "number" || Date.now() - recObj.at > 24 * 3600000) continue
@@ -8069,7 +8052,11 @@ export default define({
 					w.resumeAttempts = typeof recObj.resumeAttempts === "number" ? recObj.resumeAttempts : 0
 					w.lifetimeContinues = typeof recObj.lifetimeContinues === "number" ? recObj.lifetimeContinues : 0
 					w.episodeRefires = typeof recObj.episodeRefires === "number" ? recObj.episodeRefires : 0
-					w.restoredRecordAt = recObj.at
+					// The message the restored counters were reset against: the
+					// dedup in noteInboundUserMessage then treats a history scan
+					// finding it again as already-seen, instead of re-resetting
+					// the restored ordinal (I2, ses_d60ac27a1).
+					if (typeof recObj.lastUserMessageId === "string") w.lastUserMessageID = recObj.lastUserMessageId
 					dbg(`${short(sid)} counters restored: workRetries=${w.workRetries} resumeAttempts=${w.resumeAttempts} lifetimeContinues=${w.lifetimeContinues}`)
 					arDebug(`counter RESTORE sid=${short(sid)} workRetries=${w.workRetries} resumeAttempts=${w.resumeAttempts}`)
 				}
