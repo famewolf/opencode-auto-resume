@@ -476,6 +476,13 @@ interface SessionWatch {
 	lastUserMessageID?: string
 	/** Timestamp fallback for the same check, for messages carrying no id. */
 	lastUserMessageSeenAt: number
+	/** `at` of the durable counter record last restored into this watch (0 = none).
+	 * A history scan finding only a message older than this record must not
+	 * re-reset the counters: the record was written after that message, so it
+	 * already reflects post-message state (I2, ses_d60ac27a1, 2026-12-23:
+	 * restore set workRetries=1, then a fresh watch re-reset on the same
+	 * 04:59 message and the next claim read #1 again). */
+	restoredRecordAt: number
 	/** Tokens currently in the context window, from `session.usage.updated`. */
 	lastTokenTotal: number
 	/** Saturation intervention is one-shot per turn, like v1's `contextWrapupAttempts`. */
@@ -2179,6 +2186,7 @@ export default define({
 				w.lifetimeContinues ??= 0
 				w.inflightTools ??= new Map()
 				w.lastStuckToolCheck ??= 0
+				w.restoredRecordAt ??= 0
 				return w
 			}
 			if (!w) {
@@ -2262,6 +2270,7 @@ export default define({
 					unknownToolSuggestionSent: false,
 					checkedToolPartIDs: new Set(),
 					lastUserMessageSeenAt: 0,
+					restoredRecordAt: 0,
 					lastSilentReasoningCheck: 0,
 					lastStuckToolCheck: 0,
 					lastTokenTotal: 0,
@@ -3773,8 +3782,14 @@ export default define({
 					// delivered nudge postdates a misclassified reset of that
 					// same nudge and is adopted. The decision is logged every
 					// claim so a lost ordinal is provable from arDebug alone.
+					// 2026-12-24: the pre-read snapshot is taken BEFORE the
+					// reset runs, so when resetAt is set it predates the
+					// reset by construction — a stale write of the old count
+					// landing between the user message and the reset must
+					// never be adopted (it read #3 after a genuine reset).
 					const recThreshold = resetAt ?? w.lastGenuineUserAt
-					const recAdopted = recAt > recThreshold && recRetries > w.workRetries
+					const recAdopted =
+						resetAt === undefined && recAt > recThreshold && recRetries > w.workRetries
 					// Log only disagreements: agreement is the common case and
 					// silence keeps the log (and claim latency) lean.
 					if (recErr || recRetries !== w.workRetries) {
@@ -4861,6 +4876,18 @@ export default define({
 			if (!isNew) return undefined
 			w.lastUserMessageID = latest.id
 			if (typeof latest.at === "number") w.lastUserMessageSeenAt = latest.at
+			// A message older than the restored durable record was already
+			// reflected when that record was written; re-resetting here wipes
+			// the restored ordinal (see restoredRecordAt). Mark it seen above
+			// and stop: no budget resets, no reset return.
+			if (
+				w.restoredRecordAt > 0 &&
+				typeof latest.at === "number" &&
+				latest.at <= w.restoredRecordAt
+			) {
+				dbg(`${short(sid)} message predates restored counter record — keeping restored counters`)
+				return undefined
+			}
 			// Our own injections travel the visible channel as real user messages.
 			// They start a new turn but carry no new instructions: re-arming on
 			// them clears the budgets just spent and the same errors refire on
@@ -5021,7 +5048,13 @@ export default define({
 			// user message re-suggest the same stale errors (2026-10-04: one
 			// bash suggestion per message, long after the model moved to shell).
 			// New error parts still count fresh toward the threshold.
-			return w.lastGenuineUserAt
+			// Return the reset EXECUTION time, not the message time: the claim
+			// reconcile compares the durable record against this boundary, and
+			// a record written between the message and this reset (by a
+			// concurrent claim) must lose — returning the message time let it
+			// win and resurrect the pre-reset count (I1, ses_d60e00b6, 2026-12-22:
+			// reset at 19:46:50, record @19:46:49 adopted, claimed 2->3).
+			return Date.now()
 		}
 
 		/** Read history and run the inbound-message arbiter, best effort. Used
@@ -7275,21 +7308,34 @@ export default define({
 			}
 		}
 
+		// Serialize counter writes per session and read `w` at write time, so
+		// a fire-and-forget sync issued before a reset/claim cannot land
+		// after it and resurrect the old count (2026-12-24).
+		const syncCounterChains = new Map<string, Promise<void>>()
 		async function syncCounters(sid: string, w: SessionWatch) {
+			const prev = syncCounterChains.get(sid) ?? Promise.resolve()
+			const run = prev.catch(() => {}).then(async () => {
+				try {
+					const st = ctx.storage
+					if (!st?.set) return
+					const key = `${COUNTER_STATE_PREFIX}${sid}`
+					await st.set(key, {
+						v: 1,
+						workRetries: w.workRetries ?? 0,
+						resumeAttempts: w.resumeAttempts ?? 0,
+						lifetimeContinues: w.lifetimeContinues ?? 0,
+						episodeRefires: w.episodeRefires ?? 0,
+						at: Date.now()
+					})
+				} catch (e) {
+					dbg(`${short(sid)} counter sync failed:`, e instanceof Error ? e.message : String(e))
+				}
+			})
+			syncCounterChains.set(sid, run)
 			try {
-				const st = ctx.storage
-				if (!st?.set) return
-				const key = `${COUNTER_STATE_PREFIX}${sid}`
-				await st.set(key, {
-					v: 1,
-					workRetries: w.workRetries ?? 0,
-					resumeAttempts: w.resumeAttempts ?? 0,
-					lifetimeContinues: w.lifetimeContinues ?? 0,
-					episodeRefires: w.episodeRefires ?? 0,
-					at: Date.now()
-				})
-			} catch (e) {
-				dbg(`${short(sid)} counter sync failed:`, e instanceof Error ? e.message : String(e))
+				await run
+			} finally {
+				if (syncCounterChains.get(sid) === run) syncCounterChains.delete(sid)
 			}
 		}
 
@@ -8023,6 +8069,7 @@ export default define({
 					w.resumeAttempts = typeof recObj.resumeAttempts === "number" ? recObj.resumeAttempts : 0
 					w.lifetimeContinues = typeof recObj.lifetimeContinues === "number" ? recObj.lifetimeContinues : 0
 					w.episodeRefires = typeof recObj.episodeRefires === "number" ? recObj.episodeRefires : 0
+					w.restoredRecordAt = recObj.at
 					dbg(`${short(sid)} counters restored: workRetries=${w.workRetries} resumeAttempts=${w.resumeAttempts} lifetimeContinues=${w.lifetimeContinues}`)
 					arDebug(`counter RESTORE sid=${short(sid)} workRetries=${w.workRetries} resumeAttempts=${w.resumeAttempts}`)
 				}
