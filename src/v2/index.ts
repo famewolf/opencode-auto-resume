@@ -2140,6 +2140,18 @@ export default define({
 		 */
 		const openShells = new Map<string, { sessionID: string; startedAt: number }>()
 
+		/**
+		 * todowrite call ids, kept at plugin scope rather than on the watch:
+		 * `inflightTools` dies with the watch, and a watch rebuild between a
+		 * todowrite's `session.tool.called` and its `session.tool.success`
+		 * used to drop the todo-cache capture entirely, leaving storage (the
+		 * only surviving source in service mode) on the previous list — every
+		 * later nudge then quoted stale todos. Call ids here survive rebuilds
+		 * and are deleted on success.
+		 */
+		const todoCallIds = new Map<string, number>()
+		const TODO_CALL_MAX_MS = 5 * 60_000
+
 		/** Number of shells currently open for `sid`, pruning stale entries. */
 		function openShellCount(sid: string, now = Date.now()): number {
 			let n = 0
@@ -7764,6 +7776,13 @@ export default define({
 						const callId =
 							typeof ev.data?.id === "string" && ev.data.id ? ev.data.id : `${name}#${Date.now()}`
 						w.inflightTools.set(callId, { name: String(name).toLowerCase(), at: Date.now() })
+						if (String(name).toLowerCase() === "todowrite") {
+							const now = Date.now()
+							for (const [id, at] of todoCallIds) {
+								if (now - at > TODO_CALL_MAX_MS) todoCallIds.delete(id)
+							}
+							todoCallIds.set(callId, now)
+						}
 					}
 					// Any real tool work between completions legitimises the next
 					// task_complete — reset the repeat-signal counter. task_complete
@@ -7841,6 +7860,13 @@ export default define({
 							const oldest = w.inflightTools.keys().next().value
 							if (typeof oldest === "string") w.inflightTools.delete(oldest)
 						}
+						// inflightTools dies with the watch, so a success landing
+						// after a rebuild has no name there — fall back to the
+						// plugin-scope record of todowrite call ids.
+						const isTodoWrite =
+							toolName === "todowrite" ||
+							(callId !== undefined && todoCallIds.has(callId))
+						if (callId !== undefined) todoCallIds.delete(callId)
 						// --- Todo-cache write: a completed todowrite carries the full
 						// updated list in metadata.todos. Any array — including an
 						// empty one, i.e. the model cleared the board — is
@@ -7848,7 +7874,7 @@ export default define({
 						// restart-surviving source in service mode. Stays inside
 						// this block: toolName is captured above, before the
 						// inflight delete.
-						if (toolName === "todowrite" && typeof ev.data?.metadata === "object" && ev.data.metadata !== null) {
+						if (isTodoWrite && typeof ev.data?.metadata === "object" && ev.data.metadata !== null) {
 							const todos = (ev.data.metadata as { todos?: unknown }).todos
 							if (Array.isArray(todos)) {
 								const list = normalizeTodoList({ todos }) ?? []
