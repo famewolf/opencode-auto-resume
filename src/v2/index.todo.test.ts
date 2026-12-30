@@ -18,11 +18,12 @@ const SID = "ses_todo"
  * session message log: every `todowrite` call is persisted as a tool part whose
  * input carries the whole list, so the newest completed call IS the current list.
  * Every completed todowrite is captured from the tool-success event and written
- * through to the plugin's own `todos/<sessionID>` storage key; a present record
- * is authoritative (including an empty one — the board was cleared), and it is
- * the only source in service mode. A MISSING record (null, as real storage
- * answers on absence) means this plugin never captured for the session, and
- * only then is the log read as the secondary source.
+ * through to the plugin's own `todos/<sessionID>` storage key, and the log is
+ * consulted first on every read — a present storage record is only a fallback
+ * for hosts with no transport source (service mode), where it is authoritative
+ * (including an empty one — the board was cleared). A MISSING record (null, as
+ * real storage answers on absence) means this plugin never captured for the
+ * session.
  *
  * Three things are under test:
  *
@@ -407,9 +408,9 @@ describe("v2: the todo list is read from the session message log", () => {
 		)
 		expect(injected).toHaveLength(1)
 		expect(injected[0].text).toContain("Write the migration guide")
-		// Consulted first and missed (no record yet — e.g. todos written before
-		// this plugin version existed); the log then answers as the secondary source.
-		expect(storageReads).toContain(`todos/${SID}`)
+		// The log is consulted first and answers; storage is only a fallback
+		// for hosts with no transport source, so it is not read here.
+		expect(storageReads).not.toContain(`todos/${SID}`)
 		expect(logs.some((l) => l.includes("todos via ctx.client.session.message.list"))).toBe(true)
 	})
 
@@ -429,6 +430,22 @@ describe("v2: the todo list is read from the session message log", () => {
 		expect(injected).toHaveLength(1)
 		expect(injected[0].text).toContain("newest open item")
 		expect(injected[0].text).not.toContain("older open item")
+	})
+
+	test("a stale storage record loses to a newer completed todowrite in the log", async () => {
+		// The live failure: storage held a mid-task capture (3 in_progress /
+		// 4 pending) after the final all-completed todowrite, and a
+		// storage-first read served that stale list to every later nudge.
+		// The log is ground truth: a newer completed todowrite wins.
+		const { injected, logs } = await replay(
+			[{ text: CELEBRATED }],
+			OPEN,
+			{},
+			{},
+			[msg([part(CLOSED, Date.now())])],
+		)
+		expect(injected).toEqual([])
+		expect(logs.some((l) => l.includes("no open todos — latching completion"))).toBe(true)
 	})
 
 	test("an unfinished todowrite is ignored, not half-read", async () => {

@@ -3921,12 +3921,27 @@ export default define({
 			const w = ensureWatch(sid)
 			const now = Date.now()
 			if (w.todosFetchedAt && now - w.todosFetchedAt < TODO_CACHE_TTL_MS) return w.todos
-			// 1. The self-written cache: a present record is authoritative (an
-			// empty list means the model cleared the board), and it is the only
-			// source that works in service mode, where neither the client nor
-			// any HTTP candidate exists. An absent record means this plugin
-			// never captured for the session — only then pay for the transport
-			// reads below.
+			// 1. The message log is ground truth: the newest completed todowrite
+			// is the current list, whatever the event capture or a previous
+			// read wrote through. Reading the self-written cache first made a
+			// mid-task record authoritative forever — a capture that missed the
+			// final todowrite (inflight entry lost on a watch rebuild, a
+			// duplicate instance racing the write) left every later nudge
+			// quoting a stale list. A hit is written through, so one
+			// successful log read keeps serving even after the transport
+			// degrades.
+			const fromMessages = await todosFromMessageSources(sid)
+			if (fromMessages) {
+				w.todos = fromMessages
+				w.todosFetchedAt = now
+				writeThroughTodos(sid, fromMessages)
+				return fromMessages
+			}
+			// 2. The self-written cache, only when no transport source answered
+			// (service mode: neither the client nor any HTTP candidate exists).
+			// A present record is authoritative there (an empty list means the
+			// model cleared the board); an absent record means this plugin
+			// never captured for the session.
 			if (ctx.storage) {
 				try {
 					const raw = await ctx.storage.get(`todos/${sid}`)
@@ -3939,16 +3954,6 @@ export default define({
 				} catch (e) {
 					dbg(`${short(sid)} todo read failed:`, e instanceof Error ? e.message : String(e))
 				}
-			}
-			// 2. Transport reads as a secondary source. A hit is also written
-			// through, so one successful log read keeps serving even after the
-			// transport degrades.
-			const fromMessages = await todosFromMessageSources(sid)
-			if (fromMessages) {
-				w.todos = fromMessages
-				w.todosFetchedAt = now
-				writeThroughTodos(sid, fromMessages)
-				return fromMessages
 			}
 			return w.todos
 		}
