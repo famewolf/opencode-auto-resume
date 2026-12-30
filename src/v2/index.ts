@@ -1430,6 +1430,10 @@ export function normalizeTodoList(input: unknown): Todo[] | undefined {
 	if (input === null || typeof input !== "object") return undefined
 	const todos = (input as { todos?: unknown }).todos
 	if (!Array.isArray(todos)) return undefined
+	// An explicitly empty array is a real todowrite: the board was cleared.
+	// Returning undefined here made todosFromMessages skip the call as
+	// "malformed" and fall back to the previous pending list forever.
+	if (todos.length === 0) return []
 	const out: Todo[] = []
 	for (const entry of todos) {
 	if (entry === null || typeof entry !== "object") continue
@@ -1463,11 +1467,12 @@ export function normalizeTodoList(input: unknown): Todo[] | undefined {
  * order, and skip a malformed historical call while keeping the previous valid
  * list.
  *
- * Returns `undefined`, never `[]`, so "no todos exist" stays distinguishable from
- * "we could not look" - that distinction is what keeps this diagnosable instead of
- * silently degrading.
+ * Returns `undefined` only when no completed todowrite yielded a valid list,
+ * so "we could not look" stays distinguishable from "the board was cleared"
+ * (a completed todowrite with `todos: []` returns `[]`). That distinction is
+ * what keeps this diagnosable instead of silently degrading.
  */
-function todosFromMessages(messages: unknown): Todo[] | undefined {
+export function todosFromMessages(messages: unknown): Todo[] | undefined {
 	if (!Array.isArray(messages)) return undefined
 	const candidates: { list: Todo[]; at: number | null; order: number }[] = []
 	let order = 0

@@ -1,5 +1,5 @@
 import { describe, test, expect } from "bun:test"
-import plugin from "./index"
+import plugin, { normalizeTodoList, todosFromMessages } from "./index"
 import { capturePluginLogs, waitForLogLine } from "./test-utils"
 
 const wait = (ms: number) => new Promise((r) => setTimeout(r, ms))
@@ -278,6 +278,34 @@ describe("todo cache in service mode", () => {
 		expect(record?.todos?.map((t) => t.content)).toContain("field-marker")
 	})
 
+	test("todowrite capture survives a watch rebuild between called and success", async () => {
+		// A revert between the called and success events drops the watch
+		// (sessions.delete), so the per-watch inflightTools entry is gone
+		// when success lands. The capture must still fire via the
+		// plugin-scope todowrite call-id record, or storage keeps the
+		// pre-todowrite list and every nudge quotes stale todos.
+		const sid = "ses_todoCache_service_rebuild-" + Date.now()
+		const { injected, store } = await replay({
+			sid,
+			mode: "service",
+			turns: [
+				{
+					text: "working on it",
+					pre: [
+						{ type: "session.tool.called", data: { id: "call_1", tool: "todowrite" } },
+						{ type: "session.revert.committed" },
+						{ type: "session.tool.success", data: { id: "call_1", metadata: { todos: TODOS } } },
+					],
+					waitFor: FIRE_1,
+				},
+			],
+			todos: [],
+		})
+		expect(injected[0]).toContain("field-marker")
+		const record = store.get(`todos/${sid}`) as { todos?: Array<{ content?: string }> } | undefined
+		expect(record?.todos?.map((t) => t.content)).toContain("field-marker")
+	})
+
 	test("after the in-memory TTL the self-written cache still feeds the trigger", async () => {
 		const sid = "ses_todoCache_service_ttl-" + Date.now()
 		const { injected, store } = await replay({
@@ -312,5 +340,86 @@ describe("todo cache in service mode", () => {
 		expect(Array.isArray(record?.todos)).toBe(true)
 		expect((record?.todos ?? []).length).toBe(0)
 		expect(injected.some((t) => t.includes("field-marker") && t !== injected[0])).toBe(false)
+	})
+})
+
+// Message-log parser: a completed todowrite with todos: [] clears the board,
+// so the newest list must win over an older pending list instead of being
+// skipped as "malformed" and resurrecting the stale todos on every idle.
+const todowriteMessage = (todos: unknown, end: number) => ({
+	content: [
+		{
+			type: "tool",
+			name: "todowrite",
+			state: { status: "completed", input: { todos }, time: { end } },
+		},
+	],
+})
+
+describe("todosFromMessages empty board", () => {
+	test("normalizeTodoList returns [] for an explicitly empty array", () => {
+		expect(normalizeTodoList({ todos: [] })).toEqual([])
+	})
+
+	test("normalizeTodoList returns undefined when every entry is malformed", () => {
+		expect(normalizeTodoList({ todos: [{ noContent: true }] })).toBeUndefined()
+	})
+
+	test("a newer empty todowrite wins over an older pending list", () => {
+		const messages = [
+			todowriteMessage([], 200),
+			todowriteMessage([{ content: "stale", status: "pending" }], 100),
+		]
+		expect(todosFromMessages(messages)).toEqual([])
+	})
+
+	test("a newer malformed todowrite falls back to the previous valid list", () => {
+		const messages = [
+			todowriteMessage([{ noContent: true }], 200),
+			todowriteMessage([{ content: "kept", status: "pending" }], 100),
+		]
+		expect(todosFromMessages(messages)).toEqual([
+			{ content: "kept", status: "pending", priority: "medium" },
+		])
+	})
+})
+
+describe("todo list parsing from the message log", () => {
+	test("normalizeTodoList treats an explicitly empty array as a cleared board", () => {
+		expect(normalizeTodoList({ todos: [] })).toEqual([])
+	})
+
+	test("normalizeTodoList still rejects a non-empty array with no valid entries", () => {
+		expect(normalizeTodoList({ todos: [{ content: 42, status: "pending" }] })).toBeUndefined()
+		expect(normalizeTodoList({})).toBeUndefined()
+		expect(normalizeTodoList(null)).toBeUndefined()
+	})
+
+	const todowriteMessage = (todos: unknown, end: number) => ({
+		content: [
+			{
+				type: "tool",
+				name: "todowrite",
+				state: { status: "completed", input: { todos }, time: { end } },
+			},
+		],
+	})
+
+	test("a newest empty todowrite wins over an older pending list", () => {
+		// Messages arrive newest-first; before the empty-array fix this fell
+		// back to the older pending list and every idle nudged stale todos.
+		const messages = [
+			todowriteMessage([], 200),
+			todowriteMessage([{ content: "stale", status: "pending" }], 100),
+		]
+		expect(todosFromMessages(messages)).toEqual([])
+	})
+
+	test("a newest malformed todowrite still falls back to the previous valid list", () => {
+		const messages = [
+			todowriteMessage([{ content: 42, status: "pending" }], 200),
+			todowriteMessage([{ content: "kept", status: "pending" }], 100),
+		]
+		expect(todosFromMessages(messages)?.map((t) => t.content)).toEqual(["kept"])
 	})
 })
